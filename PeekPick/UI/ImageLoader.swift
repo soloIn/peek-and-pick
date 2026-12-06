@@ -389,18 +389,24 @@ final class ImageLoader: ObservableObject {
 
     private let pipeline: ImagePipeline
     private let prefetchPolicy: PrefetchPolicy
+    private let thumbnails: (any ThumbnailGenerating)?
     private var generations: [Int: Int] = [:]
     private var tasks: [Int: Task<Void, Never>] = [:]
+    /// 一旦确认不是图片就一直记着。缩略图出来后状态会变成 `.image`，
+    /// 但这个事实不能跟着丢——否则它又会被排进预取，把整个视频再下一遍。
+    private var nonImageIndices: Set<Int> = []
 
     init(
         fetcher: any ImageFetching = URLSessionImageFetcher(),
         budget: ImageCacheBudget = ImageCacheBudget(perImageByteCost: 14 * 1024 * 1024),
         prefetchPolicy: PrefetchPolicy = .standard,
-        retryPolicy: RetryPolicy = .standard
+        retryPolicy: RetryPolicy = .standard,
+        thumbnails: (any ThumbnailGenerating)? = ThumbnailGenerator(provider: QLThumbnailProvider())
     ) {
         let cache = ImageCache(budget: budget)
         self.pipeline = ImagePipeline(fetcher: fetcher, cache: cache, policy: retryPolicy)
         self.prefetchPolicy = prefetchPolicy
+        self.thumbnails = thumbnails
     }
 
     func state(for index: Int) -> State {
@@ -408,12 +414,7 @@ final class ImageLoader: ObservableObject {
     }
 
     /// 已经确认不是图片的序号。预取要跳过它们（U6）。
-    var knownNonImageIndices: Set<Int> {
-        Set(states.compactMap { index, state in
-            if case .nonImage = state { return index }
-            return nil
-        })
-    }
+    var knownNonImageIndices: Set<Int> { nonImageIndices }
 
     // MARK: 加载
 
@@ -464,6 +465,7 @@ final class ImageLoader: ObservableObject {
         tasks.removeAll()
         generations.removeAll()
         states.removeAll()
+        nonImageIndices.removeAll()
     }
 
     // MARK: 内部
@@ -487,9 +489,27 @@ final class ImageLoader: ObservableObject {
         let pixel = max(targetPixel, 1)
         tasks[index] = Task(priority: priority) { [weak self] in
             guard let self else { return }
-            let outcome = await self.pipeline.image(for: url, targetPixel: pixel)
+            await self.run(index: index, url: url, targetPixel: pixel, generation: generation)
+        }
+    }
+
+    /// 一次加载的全过程：取图、写回、必要时再出一张系统缩略图。
+    ///
+    /// 非图片走到两段：先落成 `.nonImage`（卡片立刻有内容，显示 MIME 与名称），
+    /// 缩略图后到再换成 `.image`。这类卡片不计入首屏时延预算（U6）。
+    private func run(index: Int, url: URL, targetPixel: Int, generation: Int) async {
+        let outcome = await pipeline.image(for: url, targetPixel: targetPixel)
+        guard !Task.isCancelled else { return }
+        apply(outcome, index: index, generation: generation)
+
+        if case .nonImage(let payload, let mime) = outcome, let thumbnails {
+            let thumbnail = await thumbnails.thumbnail(payload: payload, mime: mime, maxPixel: targetPixel)
             guard !Task.isCancelled else { return }
-            self.apply(outcome, index: index, generation: generation)
+            applyThumbnail(thumbnail, index: index, generation: generation, mime: mime)
+        }
+
+        if generations[index] == generation {
+            tasks[index] = nil
         }
     }
 
@@ -497,17 +517,32 @@ final class ImageLoader: ObservableObject {
     /// 没有它就会出现「失败闪一下然后自己好了」——旧任务比新任务晚回来时会覆盖正确结果。
     private func apply(_ outcome: ImageFetchOutcome, index: Int, generation: Int) {
         guard generations[index] == generation else { return }
-        tasks[index] = nil
         switch outcome {
         case .image(let image):
             states[index] = .image(image)
         case .nonImage(_, let mime):
+            nonImageIndices.insert(index)
             states[index] = .nonImage(mime: mime)
         case .failed(let failure):
             states[index] = .failed(failure)
         case .cancelled:
             // 取消从不出现在界面上。回到 idle，重新可见时还能再取一次。
             states[index] = .idle
+        }
+    }
+
+    /// 缩略图到了就换成图；出不来就停在文字卡上（MIME 与名称由卡片自己显示），不留空白。
+    private func applyThumbnail(
+        _ outcome: ThumbnailOutcome,
+        index: Int,
+        generation: Int,
+        mime: String
+    ) {
+        guard generations[index] == generation else { return }
+        if let image = outcome.asImage {
+            states[index] = .image(image)
+        } else {
+            states[index] = .nonImage(mime: mime)
         }
     }
 

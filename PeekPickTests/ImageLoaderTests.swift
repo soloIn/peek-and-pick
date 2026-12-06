@@ -55,6 +55,50 @@ private actor GatedFetcher: ImageFetching {
     }
 }
 
+/// 缩略图桩：立刻给结果，并记下被问了几次。
+private actor StubThumbnailer: ThumbnailGenerating {
+
+    private let result: ThumbnailOutcome
+    private(set) var requestCount = 0
+    private(set) var lastMIME: String?
+
+    init(result: ThumbnailOutcome) {
+        self.result = result
+    }
+
+    func thumbnail(payload: Data, mime: String, maxPixel: Int) async -> ThumbnailOutcome {
+        requestCount += 1
+        lastMIME = mime
+        return result
+    }
+}
+
+/// 卡在闸门上的缩略图桩：用来把「文字卡已经出了、缩略图还没到」这一瞬间定住。
+private actor GatedThumbnailer: ThumbnailGenerating {
+
+    private let result: ThumbnailOutcome
+    private var released = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(result: ThumbnailOutcome) {
+        self.result = result
+    }
+
+    func thumbnail(payload: Data, mime: String, maxPixel: Int) async -> ThumbnailOutcome {
+        if !released {
+            await withCheckedContinuation { waiters.append($0) }
+        }
+        return result
+    }
+
+    func release() {
+        released = true
+        let waiters = waiters
+        self.waiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+}
+
 private func makeImage(_ width: Int, _ height: Int) -> DecodedImage {
     let context = CGContext(
         data: nil,
@@ -97,7 +141,7 @@ struct ImageLoaderTests {
     func loadsOncePerCandidate() async {
         let image = makeImage(300, 300)
         let fetcher = ScriptedFetcher([.image(image)])
-        let loader = ImageLoader(fetcher: fetcher)
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
         let candidates = makeCandidates(imageItems)
 
         loader.load(index: 0, candidate: candidates[0])
@@ -113,7 +157,7 @@ struct ImageLoaderTests {
     @Test("失败态带的是短句，且滑回来不会自动重试")
     func failureDoesNotAutoRetry() async {
         let fetcher = ScriptedFetcher([.failed(.notFound)])
-        let loader = ImageLoader(fetcher: fetcher)
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
         let candidates = makeCandidates(imageItems)
 
         loader.load(index: 0, candidate: candidates[0])
@@ -131,7 +175,7 @@ struct ImageLoaderTests {
     func explicitRetryRecovers() async {
         let image = makeImage(300, 300)
         let fetcher = ScriptedFetcher([.failed(.transport(.timedOut)), .image(image)], repeatsLast: false)
-        let loader = ImageLoader(fetcher: fetcher)
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
         let candidates = makeCandidates(imageItems)
 
         loader.load(index: 0, candidate: candidates[0])
@@ -148,7 +192,7 @@ struct ImageLoaderTests {
     @Test("取消后回到 idle——取消不出现在界面上，也不会留下永久骨架")
     func cancelReturnsToIdle() async {
         let fetcher = GatedFetcher(outcome: .image(makeImage(300, 300)))
-        let loader = ImageLoader(fetcher: fetcher)
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
         let candidates = makeCandidates(imageItems)
 
         loader.load(index: 0, candidate: candidates[0])
@@ -167,7 +211,7 @@ struct ImageLoaderTests {
     @Test("文本候选从不取图")
     func textCandidatesAreNotFetched() async {
         let fetcher = ScriptedFetcher([.failed(.notFound)])
-        let loader = ImageLoader(fetcher: fetcher)
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
         let candidates = makeCandidates(["一段纯文本"])
 
         loader.load(index: 0, candidate: candidates[0])
@@ -177,10 +221,50 @@ struct ImageLoaderTests {
         #expect(loader.state(for: 0) == .idle)
     }
 
+    @Test("非图片候选先落成文字卡，缩略图后到再换成图")
+    func nonImageUpgradesToThumbnail() async {
+        let thumbnail = makeImage(240, 240)
+        let thumbnailer = GatedThumbnailer(result: .image(thumbnail))
+        let fetcher = ScriptedFetcher([.nonImage(payload: Data([0x00, 0x01]), mime: "application/pdf")])
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: thumbnailer)
+        let candidates = makeCandidates(imageItems)
+
+        loader.load(index: 0, candidate: candidates[0])
+
+        // 第一段：缩略图还没到，卡片已经有内容可显示（MIME），不是空白也不是永久骨架。
+        await waitUntil { loader.state(for: 0) == .nonImage(mime: "application/pdf") }
+        #expect(loader.state(for: 0) == .nonImage(mime: "application/pdf"))
+
+        // 第二段：缩略图到了就换成图。
+        await thumbnailer.release()
+        await waitUntil { loader.state(for: 0) == .image(thumbnail) }
+        #expect(loader.state(for: 0) == .image(thumbnail))
+        // 变成图之后仍然记着它不是图片，否则下次又会被排进预取，整个文件再下一遍。
+        #expect(loader.knownNonImageIndices.contains(0))
+    }
+
+    @Test("缩略图出不来就停在文字卡上，不留空白")
+    func thumbnailFailureFallsBackToTextCard() async {
+        let thumbnailer = StubThumbnailer(result: .failed(.providerFailed))
+        let fetcher = ScriptedFetcher([.nonImage(payload: Data([0x02]), mime: "video/mp4")])
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: thumbnailer)
+        let candidates = makeCandidates(imageItems)
+
+        loader.load(index: 0, candidate: candidates[0])
+        await waitUntil { loader.state(for: 0) == .nonImage(mime: "video/mp4") }
+        try? await Task.sleep(for: .milliseconds(20))
+
+        #expect(loader.state(for: 0) == .nonImage(mime: "video/mp4"))
+        let attempts = await thumbnailer.requestCount
+        #expect(attempts == 1)
+        let mime = await thumbnailer.lastMIME
+        #expect(mime == "video/mp4")
+    }
+
     @Test("非图片候选落为 nonImage，预取从此跳过它")
     func nonImageIsRememberedForPrefetch() async {
         let fetcher = ScriptedFetcher([.nonImage(payload: Data([0x00, 0x01]), mime: "video/mp4")])
-        let loader = ImageLoader(fetcher: fetcher)
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
         let candidates = makeCandidates(imageItems)
 
         loader.load(index: 1, candidate: candidates[1])
@@ -199,7 +283,7 @@ struct ImageLoaderTests {
     func prefetchStaysNearby() async {
         let image = makeImage(200, 200)
         let fetcher = ScriptedFetcher([.image(image)])
-        let loader = ImageLoader(fetcher: fetcher)
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
         let candidates = makeCandidates((0..<10).map { "https://example.com/\($0).jpg" })
 
         loader.prefetch(around: 5, candidates: candidates)
