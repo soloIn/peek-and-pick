@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import os
 import PeekPickCore
 
 /// 快捷指令里的那一步：把一批候选项摊开成整屏卡片，滑过去、点中一张，把结果交回去。
@@ -64,10 +65,17 @@ struct PeekPickChooseIntent: AppIntent {
         switch install {
         case .immediate(let outcome):
             // 空初始批次、认不出的会话标识：连前台都不必请求。
+            PickerLog.logger(.intent).notice(
+                "\(PickerLog.milestone(PickerLog.describe(outcome), isForeground: systemContext.currentMode == .foreground), privacy: .public)"
+            )
             return .result(value: ChooseResultEntity(outcome: outcome), dialog: Self.dialog(for: outcome))
 
         case .presenting(let token):
-            if systemContext.currentMode != .foreground {
+            let startedInForeground = systemContext.currentMode == .foreground
+            PickerLog.logger(.intent).notice(
+                "\(PickerLog.milestone("intent installed", isForeground: startedInForeground), privacy: .public) count=\(candidates.count, privacy: .public) hasMore=\(hasMore, privacy: .public)"
+            )
+            if !startedInForeground {
                 do {
                     // alwaysConfirm 传 true 会无条件要求一次系统确认，那不是我们要的。
                     try await continueInForeground(alwaysConfirm: false)
