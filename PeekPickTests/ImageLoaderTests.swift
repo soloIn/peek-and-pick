@@ -272,7 +272,7 @@ struct ImageLoaderTests {
         #expect(loader.knownNonImageIndices == [1])
 
         loader.prefetch(around: 2, candidates: candidates)
-        await waitUntil { loader.state(for: 3) != .idle }
+        await waitUntil { loader.state(for: 3) == .nonImage(mime: "video/mp4") }
         let urls = await fetcher.requestedURLs
         // 预取范围是两侧的 1 与 3；1 已知非图片被跳过，所以总共只有两次请求：
         // 进入视野那次（1）和预取那次（3）。
@@ -287,7 +287,7 @@ struct ImageLoaderTests {
         let candidates = makeCandidates((0..<10).map { "https://example.com/\($0).jpg" })
 
         loader.prefetch(around: 5, candidates: candidates)
-        await waitUntil { loader.states.count == 2 }
+        await waitUntil { loader.state(for: 4) == .image(image) && loader.state(for: 6) == .image(image) }
         let urls = await fetcher.requestedURLs
         #expect(Set(urls) == Set([candidates[4].remoteURL!, candidates[6].remoteURL!]))
     }

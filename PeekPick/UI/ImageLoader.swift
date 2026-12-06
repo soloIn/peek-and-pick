@@ -1,6 +1,7 @@
 import Combine
 import CoreGraphics
 import Foundation
+import os
 import PeekPickCore
 
 // MARK: - 传输层
@@ -524,6 +525,9 @@ final class ImageLoader: ObservableObject {
             nonImageIndices.insert(index)
             states[index] = .nonImage(mime: mime)
         case .failed(let failure):
+            PickerLog.logger(.image).notice(
+                "image failed \(PickerLog.describe(failure), privacy: .public) index=\(index, privacy: .public)"
+            )
             states[index] = .failed(failure)
         case .cancelled:
             // 取消从不出现在界面上。回到 idle，重新可见时还能再取一次。

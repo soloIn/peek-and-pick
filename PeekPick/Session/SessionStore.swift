@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 import PeekPickCore
 
 /// 会话的唯一所有者：呈现时机、跨轮续接、超时、抢占、收口都从这里过。
@@ -102,7 +103,9 @@ final class SessionStore: ObservableObject {
     private func installFresh(_ request: BatchRequest) -> InstallResult {
         guard !request.candidates.isEmpty else {
             lastSettlementReason = .emptyInitialBatch
-            return .immediate(.cancelled(.emptyInitialBatch))
+            let outcome = PickOutcome.cancelled(.emptyInitialBatch)
+            PickerLog.logger(.session).notice("\(PickerLog.describe(outcome), privacy: .public)")
+            return .immediate(outcome)
         }
         // 顺序不能反：先把旧会话收口成「被抢占」，再装新的。反了旧调用的句柄会泄漏，
         // 快捷指令就永久转圈。
@@ -128,6 +131,9 @@ final class SessionStore: ObservableObject {
         guard var session = sessions[request.sessionIdentifier] else {
             // 认不出的标识：静默取消，不重新弹窗、不从第 1 项重开（R13、AE11）。
             lastSettlementReason = .unknownSession
+            PickerLog.logger(.session).notice(
+                "\(PickerLog.describe(.cancelled(.unknownSession)), privacy: .public) id=\(PickerLog.shortID(request.sessionIdentifier), privacy: .public)"
+            )
             return .immediate(.cancelled(.unknownSession))
         }
         // 同一会话被再次调用，而上一轮还挂着：先恢复旧句柄，否则那个 perform() 永不返回。
@@ -216,6 +222,27 @@ final class SessionStore: ObservableObject {
 
     // MARK: - 用户活动
 
+    /// 选中第 `index` 项。视图只认「当前挂起的那个会话」，不必持有令牌。
+    ///
+    /// 连点两次天然只算一次：第一次已经把挂起句柄恢复掉，第二次找不到可恢复的句柄。
+    @discardableResult
+    func pick(candidateIndex: Int) -> Bool {
+        guard let token = currentToken() else { return false }
+        return settleAsPicked(token: token, index: candidateIndex)
+    }
+
+    /// 尾部「还有更多」。与 `pick` 同一层保护：第二次点击无效。
+    @discardableResult
+    func requestMoreFromTail() -> Bool {
+        guard let token = currentToken() else { return false }
+        return settleAsNeedsMore(token: token)
+    }
+
+    /// 顶栏的取消。
+    func cancelByUser() {
+        settleCurrent(reason: .userCancelled)
+    }
+
     /// 用户在界面上有动作：重置无交互计时。
     func noteInteraction() {
         guard presented != nil else { return }
@@ -297,6 +324,9 @@ final class SessionStore: ObservableObject {
         guard let pending = pendingIndex[token],
               var session = sessions[pending.sessionKey] else { return false }
         guard pending.resolve(outcome) else { return false }
+        PickerLog.logger(.session).notice(
+            "\(PickerLog.describe(outcome), privacy: .public) id=\(PickerLog.shortID(session.key), privacy: .public)"
+        )
         session.pending = nil
         if removeSession {
             sessions.removeValue(forKey: session.key)
