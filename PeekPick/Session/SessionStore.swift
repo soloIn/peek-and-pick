@@ -84,6 +84,10 @@ final class SessionStore: ObservableObject {
 
     init() {}
 
+    /// 进程内唯一实例。App 启动与意图拿到的是同一个对象——冷启动时意图会早于任何视图跑起来，
+    /// 这是唯一可靠的注入点（U3）。
+    static let shared = SessionStore()
+
     // MARK: - 安装批次
 
     /// 装会话。**必须在请求转入前台之前调用**（KTD3）：根视图在前台上台那一刻就会求值，
