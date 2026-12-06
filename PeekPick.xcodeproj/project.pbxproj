@@ -1,0 +1,503 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		AABBCCDD0000000000000062 /* PeekPickCore in Frameworks */ = {isa = PBXBuildFile; productRef = AABBCCDD0000000000000061 /* PeekPickCore */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		AABBCCDD0000000000000029 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AABBCCDD0000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AABBCCDD0000000000000010;
+			remoteInfo = PeekPick;
+		};
+		AABBCCDD0000000000000039 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AABBCCDD0000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AABBCCDD0000000000000010;
+			remoteInfo = PeekPick;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		AABBCCDD0000000000000011 /* PeekPick.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PeekPick.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AABBCCDD0000000000000021 /* PeekPickTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PeekPickTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		AABBCCDD0000000000000031 /* PeekPickUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PeekPickUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		AABBCCDD0000000000000050 /* PeekPick */ = {isa = PBXFileSystemSynchronizedRootGroup; path = PeekPick; sourceTree = "<group>"; };
+		AABBCCDD0000000000000051 /* PeekPickTests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = PeekPickTests; sourceTree = "<group>"; };
+		AABBCCDD0000000000000052 /* PeekPickUITests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = PeekPickUITests; sourceTree = "<group>"; };
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		AABBCCDD0000000000000013 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AABBCCDD0000000000000062 /* PeekPickCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AABBCCDD0000000000000023 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AABBCCDD0000000000000033 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		AABBCCDD0000000000000002 = {
+			isa = PBXGroup;
+			children = (
+				AABBCCDD0000000000000050 /* PeekPick */,
+				AABBCCDD0000000000000051 /* PeekPickTests */,
+				AABBCCDD0000000000000052 /* PeekPickUITests */,
+				AABBCCDD0000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		AABBCCDD0000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				AABBCCDD0000000000000011 /* PeekPick.app */,
+				AABBCCDD0000000000000021 /* PeekPickTests.xctest */,
+				AABBCCDD0000000000000031 /* PeekPickUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AABBCCDD0000000000000010 /* PeekPick */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AABBCCDD0000000000000017 /* Build configuration list for PBXNativeTarget "PeekPick" */;
+			buildPhases = (
+				AABBCCDD0000000000000012 /* Sources */,
+				AABBCCDD0000000000000013 /* Frameworks */,
+				AABBCCDD0000000000000014 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				AABBCCDD0000000000000050 /* PeekPick */,
+			);
+			name = PeekPick;
+			packageProductDependencies = (
+				AABBCCDD0000000000000061 /* PeekPickCore */,
+			);
+			productName = PeekPick;
+			productReference = AABBCCDD0000000000000011 /* PeekPick.app */;
+			productType = "com.apple.product-type.application";
+		};
+		AABBCCDD0000000000000020 /* PeekPickTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AABBCCDD0000000000000027 /* Build configuration list for PBXNativeTarget "PeekPickTests" */;
+			buildPhases = (
+				AABBCCDD0000000000000022 /* Sources */,
+				AABBCCDD0000000000000023 /* Frameworks */,
+				AABBCCDD0000000000000024 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				AABBCCDD0000000000000028 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				AABBCCDD0000000000000051 /* PeekPickTests */,
+			);
+			name = PeekPickTests;
+			packageProductDependencies = (
+			);
+			productName = PeekPickTests;
+			productReference = AABBCCDD0000000000000021 /* PeekPickTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		AABBCCDD0000000000000030 /* PeekPickUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AABBCCDD0000000000000037 /* Build configuration list for PBXNativeTarget "PeekPickUITests" */;
+			buildPhases = (
+				AABBCCDD0000000000000032 /* Sources */,
+				AABBCCDD0000000000000033 /* Frameworks */,
+				AABBCCDD0000000000000034 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				AABBCCDD0000000000000038 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				AABBCCDD0000000000000052 /* PeekPickUITests */,
+			);
+			name = PeekPickUITests;
+			packageProductDependencies = (
+			);
+			productName = PeekPickUITests;
+			productReference = AABBCCDD0000000000000031 /* PeekPickUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AABBCCDD0000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					AABBCCDD0000000000000010 = {
+						CreatedOnToolsVersion = 27.0;
+					};
+					AABBCCDD0000000000000020 = {
+						CreatedOnToolsVersion = 27.0;
+						TestTargetID = AABBCCDD0000000000000010;
+					};
+					AABBCCDD0000000000000030 = {
+						CreatedOnToolsVersion = 27.0;
+						TestTargetID = AABBCCDD0000000000000010;
+					};
+				};
+			};
+			buildConfigurationList = AABBCCDD0000000000000042 /* Build configuration list for PBXProject "PeekPick" */;
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+				"zh-Hans",
+			);
+			mainGroup = AABBCCDD0000000000000002;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				AABBCCDD0000000000000060 /* XCLocalSwiftPackageReference "PeekPickCore" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = AABBCCDD0000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AABBCCDD0000000000000010 /* PeekPick */,
+				AABBCCDD0000000000000020 /* PeekPickTests */,
+				AABBCCDD0000000000000030 /* PeekPickUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		AABBCCDD0000000000000014 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AABBCCDD0000000000000024 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AABBCCDD0000000000000034 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AABBCCDD0000000000000012 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AABBCCDD0000000000000022 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AABBCCDD0000000000000032 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		AABBCCDD0000000000000028 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AABBCCDD0000000000000010 /* PeekPick */;
+			targetProxy = AABBCCDD0000000000000029 /* PBXContainerItemProxy */;
+		};
+		AABBCCDD0000000000000038 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AABBCCDD0000000000000010 /* PeekPick */;
+			targetProxy = AABBCCDD0000000000000039 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		AABBCCDD0000000000000040 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		AABBCCDD0000000000000041 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 6.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		AABBCCDD0000000000000015 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "Peek & Pick";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.peekpick.app;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		AABBCCDD0000000000000016 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "Peek & Pick";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.peekpick.app;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		AABBCCDD0000000000000025 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.peekpick.app.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/PeekPick.app/PeekPick";
+			};
+			name = Debug;
+		};
+		AABBCCDD0000000000000026 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.peekpick.app.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/PeekPick.app/PeekPick";
+			};
+			name = Release;
+		};
+		AABBCCDD0000000000000035 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.peekpick.app.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = PeekPick;
+			};
+			name = Debug;
+		};
+		AABBCCDD0000000000000036 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.peekpick.app.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = PeekPick;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AABBCCDD0000000000000042 /* Build configuration list for PBXProject "PeekPick" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AABBCCDD0000000000000040 /* Debug */,
+				AABBCCDD0000000000000041 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AABBCCDD0000000000000017 /* Build configuration list for PBXNativeTarget "PeekPick" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AABBCCDD0000000000000015 /* Debug */,
+				AABBCCDD0000000000000016 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AABBCCDD0000000000000027 /* Build configuration list for PBXNativeTarget "PeekPickTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AABBCCDD0000000000000025 /* Debug */,
+				AABBCCDD0000000000000026 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AABBCCDD0000000000000037 /* Build configuration list for PBXNativeTarget "PeekPickUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AABBCCDD0000000000000035 /* Debug */,
+				AABBCCDD0000000000000036 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		AABBCCDD0000000000000060 /* XCLocalSwiftPackageReference "PeekPickCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = PeekPickCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AABBCCDD0000000000000061 /* PeekPickCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = PeekPickCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = AABBCCDD0000000000000001 /* Project object */;
+}
