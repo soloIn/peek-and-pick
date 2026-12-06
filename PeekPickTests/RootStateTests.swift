@@ -1,0 +1,92 @@
+import Foundation
+import Testing
+
+import PeekPickCore
+
+@testable import PeekPick
+
+/// 只给这个文件用的取图桩：不碰网络。
+private actor SilentFetcher: ImageFetching {
+    private(set) var requestCount = 0
+    func fetch(_ url: URL, targetPixel: Int) async -> ImageFetchOutcome {
+        requestCount += 1
+        return .failed(.notFound)
+    }
+}
+
+@MainActor
+@Suite("空态与根视图")
+struct RootStateTests {
+
+    private func request(count: Int) -> SessionStore.BatchRequest {
+        SessionStore.BatchRequest(
+            candidates: CandidateBatch.build(rawItems: (0..<count).map { "https://example.com/\($0 + 1).jpg" }),
+            sessionIdentifier: "",
+            hasMore: false,
+            title: nil
+        )
+    }
+
+    /// 轮询到条件成立为止：取图是异步的，主线程让出来才能推进。
+    private func waitUntil(timeout: Duration = .seconds(2), _ condition: @Sendable () async -> Bool) async {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if await condition() { return }
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    @Test("冷启动没有会话 → 空态，不出现选择器（R14）")
+    func coldStartIsEmpty() {
+        let store = SessionStore()
+        #expect(RootMode(presented: store.presented) == .empty)
+    }
+
+    @Test("会话进表 → 选择器；收口 → 立刻回到空态")
+    func dispatchFollowsSession() {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 3)) else {
+            Issue.record("安装应当呈现")
+            return
+        }
+        guard case .picker(let presented) = RootMode(presented: store.presented) else {
+            Issue.record("有会话时应当是选择器")
+            return
+        }
+        #expect(presented.candidates.count == 3)
+
+        _ = store.settleAsCancelled(token: token, reason: .userCancelled)
+        #expect(RootMode(presented: store.presented) == .empty)
+    }
+
+    @Test("返回「需要下一批」之后自己点开 App → 空态，不是僵尸选择器（R14）")
+    func needsMoreLeavesEmptyScreen() {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 3)) else {
+            Issue.record("安装应当呈现")
+            return
+        }
+        _ = store.settleAsNeedsMore(token: token)
+        // 会话本身留着（下一轮还要续），但屏幕上不该有任何存活的选择器。
+        #expect(RootMode(presented: store.presented) == .empty)
+    }
+
+    @Test("会话收口后重置加载器：状态与在飞任务都不留到下一轮")
+    func loaderResetsOnSettlement() async {
+        let fetcher = SilentFetcher()
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
+        let candidates = CandidateBatch.build(rawItems: ["https://example.com/1.jpg"])
+
+        loader.load(index: 0, candidate: candidates[0])
+        loader.reset()
+        #expect(loader.states.isEmpty)
+        #expect(loader.knownNonImageIndices.isEmpty)
+
+        // 重置之后还能重新开始：这套状态不是一次性的。
+        loader.load(index: 0, candidate: candidates[0])
+        await waitUntil { await fetcher.requestCount >= 1 }
+        let requests = await fetcher.requestCount
+        #expect(requests >= 1)
+    }
+}
