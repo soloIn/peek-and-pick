@@ -21,3 +21,9 @@ The caller-owned handoff that lets one picker run span several invocations.
 *Avoid: Pagination State, Batch Cursor*
 
 A Continuation Session is identified by a caller-supplied identifier and carries whatever "more remain" signal the caller provides. The picker retains the session so the next invocation resumes at the same position; it never decides on its own when another batch should be requested.
+
+### Session Settlement
+The single exit that ends a session and resumes the waiting invocation exactly once.
+*Avoid: Dismissal, Cleanup*
+
+A Session Settlement always carries a reason — one of a closed set the caller can branch on. Selecting, cancelling, timing out, being preempted by a newer session, and receiving an unrecognised session are all settlements; a session that has produced no settlement is still holding a waiting invocation. A session is presentable only while a settlement is still outstanding, which is what keeps a stale session from surfacing as a live picker.
