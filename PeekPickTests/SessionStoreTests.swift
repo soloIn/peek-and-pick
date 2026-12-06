@@ -1,0 +1,321 @@
+import Foundation
+import Testing
+import PeekPickCore
+@testable import PeekPick
+
+@MainActor
+@Suite("会话表与收口")
+struct SessionStoreTests {
+
+    private func request(
+        count: Int,
+        session: String = "",
+        hasMore: Bool = false,
+        title: String? = nil,
+        startingOrdinal: Int = 1
+    ) -> SessionStore.BatchRequest {
+        let items = (1...max(count, 1)).map { "https://example.com/\($0).jpg" }
+        let candidates = count == 0
+            ? []
+            : CandidateBatch.build(rawItems: items, startingOrdinal: startingOrdinal)
+        return SessionStore.BatchRequest(
+            candidates: candidates,
+            sessionIdentifier: session,
+            hasMore: hasMore,
+            title: title
+        )
+    }
+
+    @Test("新调用带 5 项 → 会话可见，首项序号为 1")
+    func freshInstallPresentsFirstItem() {
+        let store = SessionStore()
+        let install = store.install(request(count: 5))
+        guard case .presenting = install else {
+            Issue.record("应当进入呈现态，实际是 \(install)")
+            return
+        }
+        #expect(store.presented?.candidates.count == 5)
+        #expect(store.presented?.currentOrdinal == 1)
+        #expect(store.presented?.hasMore == false)
+    }
+
+    @Test("先装会话再请求前台：视图第一次求值就读到会话（KTD3）")
+    func sessionVisibleBeforeForegroundRequest() {
+        let store = SessionStore()
+        _ = store.install(request(count: 3))
+        // 意图此刻还没 await 前台请求，视图已经能读到非 nil 的快照。
+        #expect(store.presented != nil)
+    }
+
+    @Test("同一会话追加 5 项 → 候选变 10 项、停留序号不变（AE7）")
+    func appendKeepsFocus() async {
+        let store = SessionStore()
+        guard case .presenting(let firstToken) = store.install(request(count: 5)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let key = store.presented!.sessionKey
+        store.updateFocus(candidateIndex: 2, isOnTailCard: false)
+        _ = store.settleAsNeedsMore(token: firstToken)
+
+        guard case .presenting = store.install(request(count: 5, session: key)) else {
+            Issue.record("续加载应当再次呈现")
+            return
+        }
+        #expect(store.presented?.candidates.count == 10)
+        #expect(store.presented?.focusedIndex == 2)
+        #expect(store.presented?.candidates.last?.id == 10)
+    }
+
+    @Test("同一会话追加空批次 → 标记已无更多，候选仍是 10 项（AE10）")
+    func emptyBatchMarksExhausted() {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 5, hasMore: true)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let key = store.presented!.sessionKey
+        _ = store.settleAsNeedsMore(token: token)
+        guard case .presenting(let secondToken) = store.install(request(count: 5, session: key, hasMore: true)) else {
+            Issue.record("第二轮应当呈现")
+            return
+        }
+        _ = store.settleAsNeedsMore(token: secondToken)
+        // 第三轮：空批次。已加载的卡片保留，只是不再声明还有更多。
+        _ = store.install(request(count: 0, session: key))
+        #expect(store.presented?.candidates.count == 10)
+        #expect(store.presented?.hasMore == false)
+    }
+
+    @Test("首次调用 0 项 → 取消、原因初始为空、不呈现（AE12）")
+    func emptyInitialBatchSettlesImmediately() {
+        let store = SessionStore()
+        guard case .immediate(let outcome) = store.install(request(count: 0)) else {
+            Issue.record("空初始批次不该呈现")
+            return
+        }
+        #expect(outcome == .cancelled(.emptyInitialBatch))
+        #expect(store.presented == nil)
+    }
+
+    @Test("传入不存在的会话标识 → 取消、未知会话、不呈现、也不新建会话（AE11）")
+    func unknownSessionSettlesSilently() {
+        let store = SessionStore()
+        guard case .immediate(let outcome) = store.install(request(count: 3, session: "不存在的标识")) else {
+            Issue.record("未知会话不该呈现")
+            return
+        }
+        #expect(outcome == .cancelled(.unknownSession))
+        #expect(store.presented == nil)
+        // 没有新建会话：同一个未知标识再来一次，仍然是未知会话。
+        #expect(store.install(request(count: 3, session: "不存在的标识")) == .immediate(.cancelled(.unknownSession)))
+    }
+
+    @Test("会话开着时来一个新调用 → 旧调用以「被抢占」返回且只返回一次")
+    func newSessionPreemptsOld() async {
+        let store = SessionStore()
+        guard case .presenting(let oldToken) = store.install(request(count: 3)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let oldValue = Task { await store.waitForSelection(token: oldToken) }
+        _ = store.install(request(count: 4))
+        let outcome = await oldValue.value
+        #expect(outcome == .cancelled(.superseded))
+        #expect(store.presented?.candidates.count == 4)
+        // 再撤一次不该有任何效果。
+        #expect(store.settleAsCancelled(token: oldToken, reason: .userCancelled) == false)
+    }
+
+    @Test("计时到期 → 取消、原因等待超时（AE14 的第一条路径）")
+    func inactivityTimeoutSettles() async {
+        let store = SessionStore()
+        store.idleTimeout = .milliseconds(20)
+        guard case .presenting(let token) = store.install(request(count: 3)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let outcome = await store.waitForSelection(token: token)
+        #expect(outcome == .cancelled(.timedOut))
+        #expect(store.presented == nil)
+    }
+
+    @Test("用户有动作会重置计时")
+    func interactionPostponesTimeout() async {
+        let store = SessionStore()
+        store.idleTimeout = .milliseconds(60)
+        guard case .presenting(let token) = store.install(request(count: 3)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(40))
+        store.noteInteraction()
+        try? await Task.sleep(for: .milliseconds(40))
+        // 若计时没被重置，这里已经收口了。
+        #expect(store.presented != nil)
+        _ = store.settleAsCancelled(token: token, reason: .userCancelled)
+    }
+
+    @Test("转入后台即收口（AE14 的第二条路径）")
+    func backgroundSettles() async {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 3)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let waiting = Task { await store.waitForSelection(token: token) }
+        store.applicationDidEnterBackground()
+        let outcome = await waiting.value
+        #expect(outcome == .cancelled(.systemCancelled))
+        #expect(store.presented == nil)
+    }
+
+    @Test("返回「需要下一批」后用户自己点开 App → 空态，不是僵尸选择器（R14）")
+    func needsMoreDropsBackToEmptyState() {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 3, hasMore: true)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let key = store.presented!.sessionKey
+        _ = store.settleAsNeedsMore(token: token)
+        #expect(store.presented == nil)
+        // 会话本身还在，所以下一轮还能续上原位而不是从第 1 项重开。
+        #expect(store.install(request(count: 2, session: key)).isPresenting)
+    }
+
+    @Test("同一会话被恢复两次（模拟重复点击）→ 第二次无效，不崩溃")
+    func doubleSettleIsNoOp() {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 3)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        #expect(store.settleAsPicked(token: token, index: 0) == true)
+        #expect(store.settleAsPicked(token: token, index: 0) == false)
+        #expect(store.settleAsCancelled(token: token, reason: .userCancelled) == false)
+    }
+
+    @Test("选中回传内容、两道序号与透传标识（R12）")
+    func pickCarriesBothOrdinals() async {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 12)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let waiting = Task { await store.waitForSelection(token: token) }
+        _ = store.settleAsPicked(token: token, index: 7)
+        guard case .picked(let selection) = await waiting.value else {
+            Issue.record("应当返回选中")
+            return
+        }
+        #expect(selection.sessionOrdinal == 8)
+        #expect(selection.batchOrdinal == 8)
+        #expect(selection.content == "https://example.com/8.jpg")
+        #expect(selection.passthroughID == "https://example.com/8.jpg")
+    }
+
+    @Test("选区落在上一批时批次内序号为空")
+    func earlierBatchHasNilBatchOrdinal() async {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 5)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let key = store.presented!.sessionKey
+        _ = store.settleAsNeedsMore(token: token)
+        guard case .presenting(let secondToken) = store.install(request(count: 5, session: key)) else {
+            Issue.record("第二轮应当呈现")
+            return
+        }
+        let waiting = Task { await store.waitForSelection(token: secondToken) }
+        _ = store.settleAsPicked(token: secondToken, index: 2)
+        guard case .picked(let selection) = await waiting.value else {
+            Issue.record("应当返回选中")
+            return
+        }
+        #expect(selection.sessionOrdinal == 3)
+        #expect(selection.batchOrdinal == nil)
+    }
+
+    @Test("站在尾部状态卡上按「还有更多」→ 下一轮落在追加后的第一张新卡")
+    func tailCardFocusLandsOnFirstNewCandidate() {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 5, hasMore: true)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let key = store.presented!.sessionKey
+        store.updateFocus(candidateIndex: nil, isOnTailCard: true)
+        _ = store.settleAsNeedsMore(token: token)
+        _ = store.install(request(count: 3, session: key))
+        #expect(store.presented?.focusedIndex == 5)
+        #expect(store.presented?.isOnTailCard == false)
+    }
+
+    @Test("停在候选卡上按「还有更多」→ 落回原卡")
+    func candidateFocusIsPreserved() {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 5, hasMore: true)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let key = store.presented!.sessionKey
+        store.updateFocus(candidateIndex: 3, isOnTailCard: false)
+        _ = store.settleAsNeedsMore(token: token)
+        _ = store.install(request(count: 3, session: key))
+        #expect(store.presented?.focusedIndex == 3)
+    }
+
+    @Test("同一会话标识连续两次调用 → 前一次的句柄被显式恢复")
+    func duplicateInvocationResumesPreviousHandle() async {
+        let store = SessionStore()
+        guard case .presenting(let firstToken) = store.install(request(count: 3)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let key = store.presented!.sessionKey
+        let waiting = Task { await store.waitForSelection(token: firstToken) }
+        // 同一个标识再来一次，此时上一轮还挂着。
+        guard case .presenting = store.install(request(count: 2, session: key)) else {
+            Issue.record("重复调用应当呈现")
+            return
+        }
+        let outcome = await waiting.value
+        #expect(outcome == .cancelled(.superseded))
+    }
+
+    @Test("intent 任务被取消 → 以「被系统取消」收口，句柄不残留")
+    func taskCancellationSettles() async {
+        let store = SessionStore()
+        store.idleTimeout = .seconds(30)
+        guard case .presenting(let token) = store.install(request(count: 3)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let waiting = Task { await store.waitForSelection(token: token) }
+        try? await Task.sleep(for: .milliseconds(10))
+        waiting.cancel()
+        let outcome = await waiting.value
+        #expect(outcome == .cancelled(.systemCancelled))
+        #expect(store.presented == nil)
+    }
+
+    @Test("请求转入前台失败 → 以「无法转入前台」返回，会话不留在屏幕上")
+    func foregroundFailureSettles() {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 3)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        #expect(store.settleAsCancelled(token: token, reason: .foregroundUnavailable))
+        #expect(store.presented == nil)
+    }
+}
+
+private extension SessionStore.InstallResult {
+    var isPresenting: Bool {
+        if case .presenting = self { return true }
+        return false
+    }
+}

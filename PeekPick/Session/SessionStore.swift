@@ -1,0 +1,385 @@
+import Combine
+import Foundation
+import PeekPickCore
+
+/// 会话的唯一所有者：呈现时机、跨轮续接、超时、抢占、收口都从这里过。
+///
+/// 两条不变式撑起整个设计：
+/// 1. **只有存在挂起句柄的会话才对视图可见**——所以「快捷指令取批次失败、用户随后自己点开 App」
+///    不会看到一张活着的僵尸选择器，R14 自动成立。
+/// 2. **挂起句柄是一次性的**：恢复前先置空，双恢复就是不可能而非「很少发生」；
+///    外层再包一层取消处理，补上「至少恢复一次」的另一半。
+@MainActor
+final class SessionStore: ObservableObject {
+
+    // MARK: - 对外类型
+
+    /// 一次调用带进来的东西。候选项已在意图层完成分类。
+    struct BatchRequest: Sendable {
+        var candidates: [PreviewCandidate]
+        /// 空串表示首次调用。
+        var sessionIdentifier: String
+        var hasMore: Bool
+        var title: String?
+
+        init(candidates: [PreviewCandidate], sessionIdentifier: String, hasMore: Bool, title: String?) {
+            self.candidates = candidates
+            self.sessionIdentifier = sessionIdentifier
+            self.hasMore = hasMore
+            self.title = title
+        }
+    }
+
+    enum InstallResult: Sendable, Equatable {
+        /// 会话已进表、已有挂起句柄，视图此刻就能读到它。调用方随后去请求前台。
+        case presenting(token: UUID)
+        /// 不需要呈现选择器，立刻就是这个结果。
+        case immediate(PickOutcome)
+    }
+
+    /// 视图渲染用的只读快照。
+    struct Presented: Identifiable, Sendable, Equatable {
+        let sessionKey: String
+        let candidates: [PreviewCandidate]
+        let hasMore: Bool
+        let title: String?
+        /// 最近一张候选的序号（0-based）。滚到尾部状态卡时它停住不变。
+        let focusedIndex: Int
+        /// 焦点是否落在尾部状态卡上。决定续加载后落在哪里。
+        let isOnTailCard: Bool
+
+        var id: String { sessionKey }
+        var loadedCount: Int { candidates.count }
+        var total: Int { candidates.count }
+        var currentOrdinal: Int? { candidates.isEmpty ? nil : focusedIndex + 1 }
+    }
+
+    // MARK: - 内部状态
+
+    private struct Session {
+        var key: String
+        var candidates: [PreviewCandidate]
+        /// 最近一批在 `candidates` 里的起点，用于算批次内序号。
+        var batchStart: Int
+        var focusedIndex: Int
+        var isOnTailCard: Bool
+        var hasMore: Bool
+        var title: String?
+        var pending: PendingSelection?
+    }
+
+    private var sessions: [String: Session] = [:]
+    private var pendingIndex: [UUID: PendingSelection] = [:]
+    private var pendingOrder: [UUID] = []
+    private var inactivityTask: Task<Void, Never>?
+
+    /// 视图正在渲染的快照。没有挂起会话时是 `nil`（= 空态）。
+    @Published private(set) var presented: Presented?
+
+    /// 前台无交互多久收口。KTD11：不抄 mac 的 600 秒——它必须短于 `perform()` 的实际预算。
+    /// 25 秒是过渡值，U1 得出预算结论后收敛。
+    var idleTimeout: Duration = .seconds(25)
+
+    private(set) var lastSettlementReason: PickCancelReason?
+
+    init() {}
+
+    // MARK: - 安装批次
+
+    /// 装会话。**必须在请求转入前台之前调用**（KTD3）：根视图在前台上台那一刻就会求值，
+    /// 会话晚一步进表，首帧就必然先闪一下空态。
+    func install(_ request: BatchRequest) -> InstallResult {
+        if request.sessionIdentifier.isEmpty {
+            return installFresh(request)
+        }
+        return resume(request)
+    }
+
+    private func installFresh(_ request: BatchRequest) -> InstallResult {
+        guard !request.candidates.isEmpty else {
+            lastSettlementReason = .emptyInitialBatch
+            return .immediate(.cancelled(.emptyInitialBatch))
+        }
+        // 顺序不能反：先把旧会话收口成「被抢占」，再装新的。反了旧调用的句柄会泄漏，
+        // 快捷指令就永久转圈。
+        settleEverySession(reason: .superseded)
+        let key = UUID().uuidString
+        var session = Session(
+            key: key,
+            candidates: request.candidates,
+            batchStart: 0,
+            focusedIndex: 0,
+            isOnTailCard: false,
+            hasMore: request.hasMore,
+            title: request.title,
+            pending: nil
+        )
+        let token = makePending(for: &session)
+        sessions[key] = session
+        present(session)
+        return .presenting(token: token)
+    }
+
+    private func resume(_ request: BatchRequest) -> InstallResult {
+        guard var session = sessions[request.sessionIdentifier] else {
+            // 认不出的标识：静默取消，不重新弹窗、不从第 1 项重开（R13、AE11）。
+            lastSettlementReason = .unknownSession
+            return .immediate(.cancelled(.unknownSession))
+        }
+        // 同一会话被再次调用，而上一轮还挂着：先恢复旧句柄，否则那个 perform() 永不返回。
+        if session.pending != nil {
+            resolvePending(&session, with: .cancelled(.superseded))
+        }
+        session.title = request.title ?? session.title
+        if request.candidates.isEmpty {
+            // 空批次即视为已无更多，已加载的卡片一律保留（R10a、AE10）。
+            session.hasMore = false
+        } else {
+            let previousCount = session.candidates.count
+            session.candidates.append(contentsOf: request.candidates.enumerated().map { offset, candidate in
+                candidate.rebased(to: previousCount + offset + 1)
+            })
+            session.batchStart = previousCount
+            session.hasMore = request.hasMore
+            if session.isOnTailCard {
+                // 用户是站在尾部状态卡上按的按钮：落回同一张卡会看不出加载发生过。
+                session.focusedIndex = previousCount
+                session.isOnTailCard = false
+            }
+        }
+        let token = makePending(for: &session)
+        sessions[session.key] = session
+        present(session)
+        return .presenting(token: token)
+    }
+
+    // MARK: - 等待与收口
+
+    /// 挂起等待用户在视图上的决定。任何分支都恰好返回一次。
+    func waitForSelection(token: UUID) async -> PickOutcome {
+        guard let pending = pendingIndex[token] else {
+            return .cancelled(.noPresenter)
+        }
+        // 收口可能早于挂接：转后台、重复调用、前台请求失败都会抢在 wait 之前。
+        // 已收口的结果必须留给后来挂接的那一方，不能退化成「无呈现方」。
+        if let settled = pending.settledOutcome {
+            retirePending(token)
+            return settled
+        }
+        let outcome = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                pending.attach(continuation)
+            }
+        } onCancel: {
+            // intent 任务被取消（用户停掉快捷指令、系统掐断）：走同一条收口函数，
+            // 否则句柄留在表里，点下去已经没人接收。
+            Task { @MainActor [weak self] in
+                _ = self?.settleAsCancelled(token: token, reason: .systemCancelled)
+            }
+        }
+        retirePending(token)
+        return outcome
+    }
+
+    /// 选中第 `index` 项（0-based，全会话累计）。
+    @discardableResult
+    func settleAsPicked(token: UUID, index: Int) -> Bool {
+        guard let session = session(for: token), session.candidates.indices.contains(index) else {
+            return false
+        }
+        let selection = PickedSelection(
+            candidate: session.candidates[index],
+            index: index,
+            batchStart: session.batchStart
+        )
+        return finish(token: token, with: .picked(selection), removeSession: true)
+    }
+
+    /// 取消收口。原因随结果一起带回去（KTD11）。
+    @discardableResult
+    func settleAsCancelled(token: UUID, reason: PickCancelReason) -> Bool {
+        lastSettlementReason = reason
+        return finish(token: token, with: .cancelled(reason), removeSession: true)
+    }
+
+    /// 用户按下尾部「还有更多」：返回会话标识，会话本身留着（候选、批次起点、停留位置），
+    /// 只清挂起句柄——于是屏幕自动落回空态，下一轮还能从原位续上。
+    @discardableResult
+    func settleAsNeedsMore(token: UUID) -> Bool {
+        guard let session = session(for: token) else { return false }
+        return finish(token: token, with: .needsMore(sessionID: session.key), removeSession: false)
+    }
+
+    // MARK: - 用户活动
+
+    /// 用户在界面上有动作：重置无交互计时。
+    func noteInteraction() {
+        guard presented != nil else { return }
+        restartInactivityTimer()
+    }
+
+    /// 焦点变化。视图在滚动落定时报上来，用于续加载后的落点与位置指示。
+    func updateFocus(candidateIndex: Int?, isOnTailCard: Bool) {
+        guard let key = presented?.sessionKey, var session = sessions[key] else { return }
+        if let candidateIndex, session.candidates.indices.contains(candidateIndex) {
+            session.focusedIndex = candidateIndex
+            session.isOnTailCard = false
+        } else if isOnTailCard {
+            session.isOnTailCard = true
+        }
+        sessions[key] = session
+        present(session)
+        restartInactivityTimer()
+    }
+
+    /// App 转入后台即收口（R2a）。挂起的进程里定时器不会推进，等它没有意义。
+    func applicationDidEnterBackground() {
+        settleCurrent(reason: .systemCancelled)
+    }
+
+    /// 收口的统一出口。
+    func settleCurrent(reason: PickCancelReason) {
+        guard let token = currentToken() else { return }
+        settleAsCancelled(token: token, reason: reason)
+    }
+
+    // MARK: - 内部
+
+    private func session(for token: UUID) -> Session? {
+        guard let key = pendingIndex[token]?.sessionKey else { return nil }
+        return sessions[key]
+    }
+
+    private func currentToken() -> UUID? {
+        pendingIndex.first(where: { !$0.value.isResolved })?.key
+    }
+
+    private func makePending(for session: inout Session) -> UUID {
+        let pending = PendingSelection(sessionKey: session.key)
+        session.pending = pending
+        pendingIndex[pending.token] = pending
+        pendingOrder.append(pending.token)
+        prunePendingsIfNeeded()
+        return pending.token
+    }
+
+    /// 等它的那一方已经拿到结果，这份记录才可以退场。
+    private func retirePending(_ token: UUID) {
+        pendingIndex.removeValue(forKey: token)
+        pendingOrder.removeAll { $0 == token }
+    }
+
+    /// 已收口的句柄要留到被消费为止，所以按上限淘汰而不是立刻删：留一点余量，
+    /// 既不会无界增长，也不会在「收口早于挂接」的竞态里把结果丢掉。
+    private func prunePendingsIfNeeded(limit: Int = 16) {
+        guard pendingOrder.count > limit else { return }
+        var remaining = pendingOrder.count
+        for token in pendingOrder where remaining > limit / 2 {
+            guard let pending = pendingIndex[token], pending.isResolved else { continue }
+            pendingIndex.removeValue(forKey: token)
+            pendingOrder.removeAll { $0 == token }
+            remaining -= 1
+        }
+    }
+
+    private func resolvePending(_ session: inout Session, with outcome: PickOutcome) {
+        guard let pending = session.pending else { return }
+        _ = pending.resolve(outcome)
+        session.pending = nil
+    }
+
+    /// 会话被收掉之后，屏幕必须立刻回到空态：`presented` 是「有挂起会话」的镜像。
+    private func finish(token: UUID, with outcome: PickOutcome, removeSession: Bool) -> Bool {
+        guard let pending = pendingIndex[token],
+              var session = sessions[pending.sessionKey] else { return false }
+        guard pending.resolve(outcome) else { return false }
+        session.pending = nil
+        if removeSession {
+            sessions.removeValue(forKey: session.key)
+        } else {
+            sessions[session.key] = session
+        }
+        present(nil)
+        return true
+    }
+
+    private func settleEverySession(reason: PickCancelReason) {
+        for key in Array(sessions.keys) {
+            guard var session = sessions[key], let pending = session.pending else { continue }
+            lastSettlementReason = reason
+            _ = pending.resolve(.cancelled(reason))
+            session.pending = nil
+            sessions.removeValue(forKey: key)
+        }
+        present(nil)
+    }
+
+    private func present(_ session: Session?) {
+        guard let session, session.pending != nil else {
+            presented = nil
+            stopInactivityTimer()
+            return
+        }
+        presented = Presented(
+            sessionKey: session.key,
+            candidates: session.candidates,
+            hasMore: session.hasMore,
+            title: session.title,
+            focusedIndex: session.focusedIndex,
+            isOnTailCard: session.isOnTailCard
+        )
+        restartInactivityTimer()
+    }
+
+    private func restartInactivityTimer() {
+        stopInactivityTimer()
+        let timeout = idleTimeout
+        inactivityTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled else { return }
+            guard let self, self.presented != nil else { return }
+            self.settleCurrent(reason: .timedOut)
+        }
+    }
+
+    private func stopInactivityTimer() {
+        inactivityTask?.cancel()
+        inactivityTask = nil
+    }
+}
+
+/// 一次性挂起句柄。恢复前先置空，所以双恢复不可能发生；
+/// 结果可以被先设置、后挂接（resolve 早于 attach），两半都不丢。
+@MainActor
+final class PendingSelection {
+    let token = UUID()
+    let sessionKey: String
+
+    private var continuation: CheckedContinuation<PickOutcome, Never>?
+    private(set) var isResolved = false
+    private(set) var settledOutcome: PickOutcome?
+
+    init(sessionKey: String) {
+        self.sessionKey = sessionKey
+    }
+
+    /// 返回 true 表示这次调用真的完成了恢复。
+    func resolve(_ outcome: PickOutcome) -> Bool {
+        guard !isResolved else { return false }
+        isResolved = true
+        settledOutcome = outcome
+        if let continuation {
+            self.continuation = nil
+            continuation.resume(returning: outcome)
+        }
+        return true
+    }
+
+    func attach(_ continuation: CheckedContinuation<PickOutcome, Never>) {
+        if let settledOutcome {
+            continuation.resume(returning: settledOutcome)
+        } else {
+            self.continuation = continuation
+        }
+    }
+}

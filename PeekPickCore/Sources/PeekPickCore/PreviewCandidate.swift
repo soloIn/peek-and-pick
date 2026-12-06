@@ -37,6 +37,11 @@ public struct PreviewCandidate: Sendable, Hashable, Identifiable {
         return false
     }
 
+    /// 追加批次时重编序号。会话表掌握全会话的累计数，批次自带的是局部的。
+    public func rebased(to newID: Int) -> PreviewCandidate {
+        PreviewCandidate(id: newID, rawValue: rawValue, kind: kind, title: title, passthroughID: passthroughID)
+    }
+
     /// 分类规则：含任何空白字符即判文本；否则要能解析成 http/https URL 且通过安全校验。
     /// 判定为文本的项按原文呈现，绝不尝试读取本地内容——`file:///...` 正是落到这一支（AE4）。
     public static func classify(_ raw: String, policy: URLSafetyPolicy = .default) -> Kind {
