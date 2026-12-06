@@ -1,0 +1,620 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import Testing
+
+@testable import PeekPickCore
+
+// MARK: - 测试替身
+
+/// 按剧本回放的取图实现。剧本用尽后就重复最后一条，模拟「一直失败」或「一直是这张图」。
+actor ScriptedFetcher: ImageFetching {
+
+    private var script: [ImageFetchOutcome]
+    private let repeatsLast: Bool
+    private(set) var requestedURLs: [URL] = []
+    private(set) var requestedPixels: [Int] = []
+
+    init(_ script: [ImageFetchOutcome], repeatsLast: Bool = true) {
+        self.script = script
+        self.repeatsLast = repeatsLast
+    }
+
+    var requestCount: Int { requestedURLs.count }
+
+    func fetch(_ url: URL, targetPixel: Int) async -> ImageFetchOutcome {
+        requestedURLs.append(url)
+        requestedPixels.append(targetPixel)
+        guard !script.isEmpty else { return .failed(.notFound) }
+        let outcome = script.count == 1 && repeatsLast ? script[0] : script.removeFirst()
+        return outcome
+    }
+}
+
+/// 让测试精确控制「请求已经开始」与「请求可以结束了」两个时刻，不用时间窗去赌。
+actor FetchGate {
+
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+    private var hasStarted = false
+    private var isReleased = false
+
+    func markStarted() {
+        hasStarted = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    func waitUntilStarted() async {
+        guard !hasStarted else { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+
+    func waitForRelease() async {
+        guard !isReleased else { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func release() {
+        isReleased = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+}
+
+/// 卡在闸门上的取图实现，用来验收「先写缓存、再看取消」这条顺序。
+actor GatedFetcher: ImageFetching {
+
+    private let gate: FetchGate
+    private let outcome: ImageFetchOutcome
+
+    init(gate: FetchGate, outcome: ImageFetchOutcome) {
+        self.gate = gate
+        self.outcome = outcome
+    }
+
+    func fetch(_ url: URL, targetPixel: Int) async -> ImageFetchOutcome {
+        await gate.markStarted()
+        await gate.waitForRelease()
+        return outcome
+    }
+}
+
+/// 只记录、不真睡的时钟：退避一秒都不必等，但也不改写被测代码的时间语义。
+actor RecordingClock: BackoffClock {
+
+    private(set) var slept: [Duration] = []
+
+    func sleep(for duration: Duration) async {
+        slept.append(duration)
+    }
+
+    var recordedDelays: [Duration] { slept }
+}
+
+private let sampleURL = URL(string: "https://example.com/a.jpg")!
+
+private func makePipeline(
+    fetcher: any ImageFetching,
+    clock: any BackoffClock = RecordingClock(),
+    costLimit: Int = 64 * 1024 * 1024
+) -> (ImagePipeline, ImageCache) {
+    let cache = ImageCache(costLimit: costLimit, countLimit: 8)
+    let pipeline = ImagePipeline(fetcher: fetcher, cache: cache, clock: clock)
+    return (pipeline, cache)
+}
+
+// MARK: - 造图
+
+private func makeCGImage(width: Int, height: Int) -> CGImage {
+    let context = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(),
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    context.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    return context.makeImage()!
+}
+
+private func makeDecodedImage(width: Int, height: Int) -> DecodedImage {
+    DecodedImage(cgImage: makeCGImage(width: width, height: height))
+}
+
+private func makePNGData(width: Int, height: Int) -> Data {
+    let image = makeCGImage(width: width, height: height)
+    let data = NSMutableData()
+    let destination = CGImageDestinationCreateWithData(
+        data as CFMutableData,
+        "public.png" as CFString,
+        1,
+        nil
+    )!
+    CGImageDestinationAddImage(destination, image, nil)
+    CGImageDestinationFinalize(destination)
+    return data as Data
+}
+
+// MARK: - 降采样
+
+@Suite("降采样")
+struct ImageDownsamplerTests {
+
+    @Test("长边缩到目标像素，比例不变")
+    func longEdgeFitsTarget() {
+        let data = makePNGData(width: 1200, height: 900)
+        let decoded = ImageDownsampler.downsample(data: data, maxPixel: 600)
+        let image = try! #require(decoded)
+        #expect(max(image.pixelWidth, image.pixelHeight) == 600)
+        // 4:3 保持：600 × 450，允许 ±1 的取整误差。
+        #expect(abs(image.pixelHeight - 450) <= 1)
+    }
+
+    @Test("已经比目标小的图不放大")
+    func neverUpscales() {
+        let data = makePNGData(width: 300, height: 200)
+        let image = ImageDownsampler.downsample(data: data, maxPixel: 600)
+        #expect(image?.pixelWidth == 300)
+        #expect(image?.pixelHeight == 200)
+    }
+
+    @Test("目标像素由调用方传入：375 与 1024 得到不同结果")
+    func targetPixelComesFromCaller() {
+        let data = makePNGData(width: 1200, height: 900)
+        let small = ImageDownsampler.downsample(data: data, maxPixel: 375)
+        let large = ImageDownsampler.downsample(data: data, maxPixel: 1024)
+        #expect(small?.pixelWidth == 375)
+        #expect(large?.pixelWidth == 1024)
+        #expect((small?.byteCost ?? 0) < (large?.byteCost ?? 0))
+    }
+
+    @Test("非图片数据解不出图，返回 nil")
+    func garbageReturnsNil() {
+        #expect(ImageDownsampler.downsample(data: Data("not an image".utf8), maxPixel: 300) == nil)
+        #expect(ImageDownsampler.downsample(data: Data(), maxPixel: 300) == nil)
+    }
+
+    @Test(
+        "目标尺寸换算不放大、不丢比例",
+        arguments: [
+            (sourceWidth: 4000, sourceHeight: 3000, maxPixel: 1000, width: 1000, height: 750),
+            (sourceWidth: 3000, sourceHeight: 4000, maxPixel: 1000, width: 750, height: 1000),
+            (sourceWidth: 200, sourceHeight: 100, maxPixel: 1000, width: 200, height: 100),
+            (sourceWidth: 1000, sourceHeight: 1000, maxPixel: 375, width: 375, height: 375)
+        ]
+    )
+    func targetSizeMath(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        maxPixel: Int,
+        width: Int,
+        height: Int
+    ) {
+        let size = ImageDownsampler.targetSize(
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight,
+            maxPixel: maxPixel
+        )
+        #expect(Int(size.width) == width)
+        #expect(Int(size.height) == height)
+    }
+
+    @Test("实测字节数不是「边长 × 4」推出来的")
+    func byteCostIsMeasured() {
+        let image = makeDecodedImage(width: 100, height: 50)
+        #expect(image.byteCost == image.cgImage.bytesPerRow * 50)
+        #expect(image.byteCost > 0)
+    }
+}
+
+// MARK: - 失败分类与预算
+
+@Suite("失败分类与预算")
+struct ImageFailureTests {
+
+    @Test(
+        "可重试的只有传输层、429 与 5xx",
+        arguments: [
+            (ImageFetchFailure.transport(.offline), true),
+            (.transport(.timedOut), true),
+            (.transport(.interrupted), true),
+            (.transport(.serverUnavailable), true),
+            (.httpStatus(429), true),
+            (.httpStatus(500), true),
+            (.httpStatus(503), true),
+            (.notFound, false),
+            (.httpStatus(403), false),
+            (.payloadTooLarge(limit: 1), false),
+            (.decodeFailed, false),
+            (.invalidURL, false),
+            // 明文 http 被传输安全策略拒绝：重试三次也不会有一次成功。
+            (.insecureConnectionBlocked, false),
+            (.blockedByPolicy(.loopbackHost), false)
+        ]
+    )
+    func retryability(failure: ImageFetchFailure, expected: Bool) {
+        #expect(failure.isRetryable == expected)
+    }
+
+    @Test("面向用户的是短句，不是裸状态码")
+    func shortDescriptions() {
+        #expect(ImageFetchFailure.notFound.shortDescription == "内容不存在")
+        #expect(ImageFetchFailure.payloadTooLarge(limit: 1).shortDescription == "内容太大")
+        #expect(ImageFetchFailure.httpStatus(403).shortDescription == "服务器返回 403")
+    }
+
+    @Test("响应体上限只有一个 16 MB，刚好在上限内的放行")
+    func singleSizeCap() {
+        #expect(ImageFetchBudget.maxResponseBytes == 16 * 1024 * 1024)
+        #expect(ImageFetchBudget.allows(declaredLength: 16 * 1024 * 1024))
+        #expect(!ImageFetchBudget.allows(declaredLength: 16 * 1024 * 1024 + 1))
+        #expect(ImageFetchBudget.allows(receivedBytes: 16 * 1024 * 1024))
+        #expect(!ImageFetchBudget.allows(receivedBytes: 16 * 1024 * 1024 + 1))
+    }
+
+    @Test("重试三次，退避约 0.6 / 1.8 / 4 秒，总共最多四次请求")
+    func retryPolicyShape() {
+        let policy = RetryPolicy.standard
+        #expect(policy.maxAttempts == 4)
+        #expect(policy.delay(afterAttempt: 1) == .milliseconds(600))
+        #expect(policy.delay(afterAttempt: 2) == .milliseconds(1800))
+        #expect(policy.delay(afterAttempt: 3) == .milliseconds(4000))
+        #expect(policy.delay(afterAttempt: 4) == nil)
+        #expect(policy.shouldRetry(after: .transport(.offline), completedAttempts: 3))
+        #expect(!policy.shouldRetry(after: .transport(.offline), completedAttempts: 4))
+        #expect(!policy.shouldRetry(after: .notFound, completedAttempts: 1))
+    }
+
+    @Test(
+        "URLError 的码翻成失败分类：断网类归离线，ATS 拒绝不重试",
+        arguments: [
+            (NSURLErrorNotConnectedToInternet, ImageFetchFailure.transport(.offline)),
+            (NSURLErrorNetworkConnectionLost, .transport(.offline)),
+            (NSURLErrorCannotFindHost, .transport(.offline)),
+            (NSURLErrorTimedOut, .transport(.timedOut)),
+            (NSURLErrorAppTransportSecurityRequiresSecureConnection, .insecureConnectionBlocked),
+            (NSURLErrorSecureConnectionFailed, .insecureConnectionBlocked),
+            (NSURLErrorCancelled, .transport(.interrupted)),
+            (-1, .transport(.interrupted))
+        ]
+    )
+    func urlErrorMapping(code: Int, expected: ImageFetchFailure) {
+        #expect(ImageFetchFailure(urlErrorCode: code) == expected)
+    }
+}
+
+// MARK: - 管线
+
+@Suite("取图管线")
+struct ImagePipelineTests {
+
+    @Test("出图：返回降采样结果并写入缓存")
+    func successCachesImage() async {
+        let data = makePNGData(width: 1200, height: 900)
+        let image = try! #require(ImageDownsampler.downsample(data: data, maxPixel: 300))
+        let fetcher = ScriptedFetcher([.image(image)])
+        let (pipeline, cache) = makePipeline(fetcher: fetcher)
+
+        let outcome = await pipeline.image(for: sampleURL, targetPixel: 300)
+        #expect(outcome.asImage?.pixelWidth == 300)
+
+        let cached = await cache.image(forKey: ImageCacheKey(url: sampleURL, targetPixel: 300))
+        #expect(cached != nil)
+        let count = await cache.count
+        #expect(count == 1)
+        let requests = await fetcher.requestCount
+        #expect(requests == 1)
+    }
+
+    @Test("404 不重试，一次就落为失败")
+    func notFoundDoesNotRetry() async {
+        let fetcher = ScriptedFetcher([.failed(.notFound)])
+        let clock = RecordingClock()
+        let (pipeline, cache) = makePipeline(fetcher: fetcher, clock: clock)
+
+        let outcome = await pipeline.image(for: sampleURL, targetPixel: 300)
+        #expect(outcome.asFailure == .notFound)
+
+        let requests = await fetcher.requestCount
+        let slept = await clock.recordedDelays
+        let cached = await cache.count
+        #expect(requests == 1)
+        #expect(slept.isEmpty)
+        #expect(cached == 0)
+    }
+
+    @Test(
+        "可重试的失败最多重试三次后落为失败",
+        arguments: [
+            ImageFetchFailure.httpStatus(500),
+            .httpStatus(429),
+            .transport(.interrupted),
+            .transport(.offline)
+        ]
+    )
+    func retriesThenGivesUp(failure: ImageFetchFailure) async {
+        let fetcher = ScriptedFetcher([.failed(failure)])
+        let clock = RecordingClock()
+        let (pipeline, _) = makePipeline(fetcher: fetcher, clock: clock)
+
+        let outcome = await pipeline.image(for: sampleURL, targetPixel: 300)
+        #expect(outcome.asFailure == failure)
+
+        let requests = await fetcher.requestCount
+        let slept = await clock.recordedDelays
+        #expect(requests == 4)
+        #expect(slept == [.milliseconds(600), .milliseconds(1800), .milliseconds(4000)])
+    }
+
+    @Test("失败不写负缓存：下一次调用会重新请求")
+    func failureIsNotCached() async {
+        let data = makePNGData(width: 400, height: 300)
+        let image = try! #require(ImageDownsampler.downsample(data: data, maxPixel: 300))
+        let fetcher = ScriptedFetcher([.failed(.notFound), .image(image)], repeatsLast: false)
+        let (pipeline, _) = makePipeline(fetcher: fetcher)
+
+        let first = await pipeline.image(for: sampleURL, targetPixel: 300)
+        #expect(first.asFailure == .notFound)
+
+        let second = await pipeline.image(for: sampleURL, targetPixel: 300)
+        #expect(second.asImage != nil)
+
+        let requests = await fetcher.requestCount
+        #expect(requests == 2)
+    }
+
+    @Test("非图片载荷原样返回，不当失败也不进图缓存")
+    func nonImagePassesThrough() async {
+        let payload = Data([0x00, 0x01, 0x02, 0x03])
+        let fetcher = ScriptedFetcher([.nonImage(payload: payload, mime: "video/mp4")])
+        let (pipeline, cache) = makePipeline(fetcher: fetcher)
+
+        let outcome = await pipeline.image(for: sampleURL, targetPixel: 300)
+        let nonImage = try! #require(outcome.asNonImage)
+        #expect(nonImage.payload == payload)
+        #expect(nonImage.mime == "video/mp4")
+
+        let count = await cache.count
+        #expect(count == 0)
+    }
+
+    @Test("同一 URL 并发两处要，只发一次请求，两边都拿到结果")
+    func concurrentCallsDeduplicate() async {
+        let data = makePNGData(width: 600, height: 450)
+        let image = try! #require(ImageDownsampler.downsample(data: data, maxPixel: 300))
+        let gate = FetchGate()
+        let fetcher = GatedFetcher(gate: gate, outcome: .image(image))
+        let (pipeline, _) = makePipeline(fetcher: fetcher)
+
+        let first = Task { await pipeline.image(for: sampleURL, targetPixel: 300) }
+        let second = Task { await pipeline.image(for: sampleURL, targetPixel: 300) }
+
+        await gate.waitUntilStarted()
+        // 给第二个调用方留出进入管线的机会，再放行——否则测到的可能是「缓存命中」而不是「去重」。
+        try? await Task.sleep(for: .milliseconds(30))
+        let inFlight = await pipeline.inFlightCount
+        #expect(inFlight == 1)
+
+        await gate.release()
+        let outcomes = await (first.value, second.value)
+        #expect(outcomes.0.asImage != nil)
+        #expect(outcomes.1.asImage != nil)
+        #expect(outcomes.0.asImage?.cgImage === outcomes.1.asImage?.cgImage)
+    }
+
+    @Test("离屏后才下完的图进缓存，重新可见时直接命中")
+    func lateCompletionIsStillCached() async {
+        let data = makePNGData(width: 600, height: 450)
+        let image = try! #require(ImageDownsampler.downsample(data: data, maxPixel: 300))
+        let fetcher = ScriptedFetcher([.image(image)])
+        let (pipeline, _) = makePipeline(fetcher: fetcher)
+
+        _ = await pipeline.image(for: sampleURL, targetPixel: 300)
+        let again = await pipeline.image(for: sampleURL, targetPixel: 300)
+        #expect(again.asImage != nil)
+
+        let requests = await fetcher.requestCount
+        #expect(requests == 1)
+    }
+
+    @Test("任务被取消时结果是「已取消」，而图仍然留下")
+    func cancellationDoesNotDiscardWork() async {
+        let data = makePNGData(width: 600, height: 450)
+        let image = try! #require(ImageDownsampler.downsample(data: data, maxPixel: 300))
+        let gate = FetchGate()
+        let fetcher = GatedFetcher(gate: gate, outcome: .image(image))
+        let (pipeline, _) = makePipeline(fetcher: fetcher)
+
+        let task = Task { await pipeline.image(for: sampleURL, targetPixel: 300) }
+        await gate.waitUntilStarted()
+        task.cancel()
+        await gate.release()
+
+        let outcome = await task.value
+        #expect(outcome.isCancelled)
+        // 顺序的验收：取消发生在「已写缓存」之后，所以图不该白白丢掉。
+        let cached = await pipeline.cachedImage(for: sampleURL, targetPixel: 300)
+        #expect(cached != nil)
+    }
+
+    @Test("同一 URL 的不同目标像素是两份缓存，各请求一次")
+    func differentTargetPixelsAreSeparateEntries() async {
+        let image = makeDecodedImage(width: 200, height: 200)
+        let fetcher = ScriptedFetcher([.image(image)])
+        let (pipeline, _) = makePipeline(fetcher: fetcher)
+
+        _ = await pipeline.image(for: sampleURL, targetPixel: 375)
+        _ = await pipeline.image(for: sampleURL, targetPixel: 1024)
+        _ = await pipeline.image(for: sampleURL, targetPixel: 375)
+
+        let requests = await fetcher.requestCount
+        #expect(requests == 2)
+        let small = await pipeline.cachedImage(for: sampleURL, targetPixel: 375)
+        let large = await pipeline.cachedImage(for: sampleURL, targetPixel: 1024)
+        #expect(small != nil)
+        #expect(large != nil)
+        let other = await pipeline.cachedImage(for: sampleURL, targetPixel: 800)
+        #expect(other == nil)
+    }
+
+    @Test("明文 http 不被安全闸门拦下（局域网壁纸服务就靠它），失败交给传输层判定")
+    func plainHTTPIsNotBlockedByPolicy() async {
+        // 安全闸门只管「本机与链路本地」，不管协议：用户自己的 `http://192.168.1.10/a.jpg`
+        // 必须能过。明文能不能真的取到，由系统的传输安全策略说了算，所以这里验的是
+        // 「管线放行、失败照原样上抛、不崩」。
+        let fetcher = ScriptedFetcher([.failed(.insecureConnectionBlocked)])
+        let (pipeline, _) = makePipeline(fetcher: fetcher)
+
+        let outcome = await pipeline.image(for: URL(string: "http://example.com/a.jpg")!, targetPixel: 300)
+        #expect(outcome.asFailure == .insecureConnectionBlocked)
+        #expect(outcome.asFailure?.shortDescription == "只能用 HTTPS 地址")
+
+        let requests = await fetcher.requestCount
+        #expect(requests == 1)
+    }
+
+    @Test("回环地址在管线里再拦一次（纵深防御）")
+    func loopbackIsBlockedAtPipelineLevel() async {
+        let fetcher = ScriptedFetcher([.failed(.decodeFailed)])
+        let (pipeline, _) = makePipeline(fetcher: fetcher)
+
+        let outcome = await pipeline.image(for: URL(string: "http://127.0.0.1/a.jpg")!, targetPixel: 300)
+        #expect(outcome.asFailure == .blockedByPolicy(.loopbackHost))
+
+        let requests = await fetcher.requestCount
+        #expect(requests == 0)
+    }
+}
+
+// MARK: - 缓存账目
+
+@Suite("缓存账目")
+struct ImageCacheTests {
+
+    @Test("同一张图写两次不重复计入")
+    func repeatedInsertIsNotDoubleCounted() async {
+        let cache = ImageCache(costLimit: 10_000_000, countLimit: 8)
+        let image = makeDecodedImage(width: 100, height: 100)
+        let key = ImageCacheKey(url: sampleURL, targetPixel: 300)
+
+        await cache.insert(image, forKey: key)
+        let afterFirst = await cache.totalCost
+        #expect(afterFirst == image.byteCost)
+
+        await cache.insert(image, forKey: key)
+        let afterSecond = await cache.totalCost
+        #expect(afterSecond == image.byteCost)
+
+        let other = makeDecodedImage(width: 100, height: 100)
+        await cache.insert(other, forKey: ImageCacheKey(url: sampleURL, targetPixel: 600))
+        let afterThird = await cache.totalCost
+        #expect(afterThird == image.byteCost + other.byteCost)
+    }
+
+    @Test("超出条数上限时淘汰最久未用的那张")
+    func evictsLeastRecentlyUsed() async {
+        let image = makeDecodedImage(width: 100, height: 100)
+        let cache = ImageCache(costLimit: image.byteCost * 3, countLimit: 2)
+        let keys = (0..<3).map { ImageCacheKey(url: URL(string: "https://example.com/\($0).jpg")!, targetPixel: 300) }
+
+        await cache.insert(image, forKey: keys[0])
+        await cache.insert(image, forKey: keys[1])
+        // 碰一下第一个，让它变成「最近用过」。
+        _ = await cache.image(forKey: keys[0])
+        await cache.insert(image, forKey: keys[2])
+
+        let count = await cache.count
+        #expect(count == 2)
+        let evicted = await cache.image(forKey: keys[1])
+        #expect(evicted == nil)
+        let kept = await cache.image(forKey: keys[0])
+        #expect(kept != nil)
+    }
+
+    @Test("清空后账目归零")
+    func removeAllResetsAccounting() async {
+        let cache = ImageCache(costLimit: 10_000_000, countLimit: 8)
+        await cache.insert(makeDecodedImage(width: 100, height: 100), forKey: ImageCacheKey(url: sampleURL, targetPixel: 300))
+        await cache.removeAll()
+        let total = await cache.totalCost
+        let count = await cache.count
+        #expect(total == 0)
+        #expect(count == 0)
+    }
+
+    @Test("预算按公式现算，夹在 48MB 与 96MB 之间")
+    func budgetClampsIntoRange() {
+        #expect(ImageCacheBudget(perImageByteCost: 1).costLimit == ImageCacheBudget.lowerBoundBytes)
+        #expect(ImageCacheBudget(perImageByteCost: 10 * 1024 * 1024).costLimit == ImageCacheBudget.lowerBoundBytes)
+        #expect(ImageCacheBudget(perImageByteCost: 20 * 1024 * 1024).costLimit == 60 * 1024 * 1024)
+        #expect(ImageCacheBudget(perImageByteCost: 40 * 1024 * 1024).costLimit == ImageCacheBudget.upperBoundBytes)
+        #expect(ImageCacheBudget(perImageByteCost: 20 * 1024 * 1024).countLimit == 9)
+        // 可见 1 + 预取 2 = 3，并发解码上限与它一致。
+        #expect(ImageFetchBudget.maxConcurrentDecodes == 3)
+    }
+}
+
+// MARK: - 预取范围
+
+@Suite("预取范围")
+struct PrefetchPolicyTests {
+
+    private func candidates(_ items: [String]) -> [PreviewCandidate] {
+        CandidateBatch.build(rawItems: items)
+    }
+
+    private let imageItems = (0..<5).map { "https://example.com/\($0).jpg" }
+
+    @Test("只看焦点两侧各一张")
+    func neighboursOnly() {
+        let policy = PrefetchPolicy.standard
+        let list = candidates(imageItems)
+        #expect(policy.prefetchIndices(focus: 0, candidates: list) == [1])
+        #expect(policy.prefetchIndices(focus: 2, candidates: list) == [1, 3])
+        #expect(policy.prefetchIndices(focus: 4, candidates: list) == [3])
+    }
+
+    @Test("半径放大后按由近到远排")
+    func radiusOrdersByDistance() {
+        // 上限松开到 5，否则默认的并发上限 3 会先把结果截断，测不到排序。
+        let policy = PrefetchPolicy(radius: 2, maxConcurrent: 5)
+        let list = candidates(imageItems)
+        #expect(policy.prefetchIndices(focus: 2, candidates: list) == [1, 3, 0, 4])
+    }
+
+    @Test("已知非图片的候选不进预取范围（U6）")
+    func knownNonImagesAreSkipped() {
+        let policy = PrefetchPolicy(radius: 2, maxConcurrent: 5)
+        let list = candidates(imageItems)
+        #expect(policy.prefetchIndices(focus: 2, candidates: list, knownNonImage: [1]) == [3, 0, 4])
+    }
+
+    @Test("文本候选从不预取")
+    func textCandidatesNeverPrefetched() {
+        let policy = PrefetchPolicy(radius: 2)
+        let list = candidates(["https://example.com/0.jpg", "这一项是文本", "https://example.com/2.jpg"])
+        #expect(policy.prefetchIndices(focus: 0, candidates: list) == [2])
+    }
+
+    @Test("并发上限压得住半径")
+    func maxConcurrentCapsResult() {
+        let policy = PrefetchPolicy(radius: 3, maxConcurrent: 2)
+        let list = candidates((0..<8).map { "https://example.com/\($0).jpg" })
+        #expect(policy.prefetchIndices(focus: 4, candidates: list).count == 2)
+    }
+
+    @Test("空列表与越界焦点都不崩")
+    func degenerateInputs() {
+        let policy = PrefetchPolicy.standard
+        #expect(policy.prefetchIndices(focus: 0, candidates: []).isEmpty)
+        let list = candidates(imageItems)
+        #expect(policy.prefetchIndices(focus: 99, candidates: list) == [3])
+        #expect(policy.prefetchIndices(focus: -5, candidates: list) == [1])
+    }
+}

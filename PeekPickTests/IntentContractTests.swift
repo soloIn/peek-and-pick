@@ -3,6 +3,7 @@ import Testing
 import PeekPickCore
 @testable import PeekPick
 
+@MainActor
 @Suite("意图契约与返回实体")
 struct IntentContractTests {
 

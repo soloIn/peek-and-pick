@@ -1,0 +1,470 @@
+import CoreGraphics
+import Foundation
+
+/// 一次取图的结局。四态：出图、非图片载荷、被取消、失败。
+///
+/// 取消不是失败——它必须是独立结果，且从不出现在界面上（U5）。
+public enum ImageFetchOutcome: Sendable {
+    case image(DecodedImage)
+    case nonImage(payload: Data, mime: String)
+    case cancelled
+    case failed(ImageFetchFailure)
+
+    public var asImage: DecodedImage? {
+        if case .image(let image) = self { return image }
+        return nil
+    }
+
+    public var asNonImage: (payload: Data, mime: String)? {
+        if case .nonImage(let payload, let mime) = self { return (payload, mime) }
+        return nil
+    }
+
+    public var asFailure: ImageFetchFailure? {
+        if case .failed(let failure) = self { return failure }
+        return nil
+    }
+
+    public var isCancelled: Bool {
+        if case .cancelled = self { return true }
+        return false
+    }
+
+    public var isRetryable: Bool {
+        asFailure?.isRetryable ?? false
+    }
+}
+
+/// 降采样后的图。`byteCost` 是它在内存里的真实占用，缓存按它记账——
+/// 不能用「边长 × 4」推，量纲会差出三个数量级（KTD10）。
+public struct DecodedImage: @unchecked Sendable {
+    public let cgImage: CGImage
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+
+    public init(cgImage: CGImage) {
+        self.cgImage = cgImage
+        self.pixelWidth = cgImage.width
+        self.pixelHeight = cgImage.height
+    }
+
+    /// 实测字节数。`bytesPerRow` 带按行对齐的填充，所以它不等于 `width × 4`。
+    public var byteCost: Int {
+        cgImage.bytesPerRow * cgImage.height
+    }
+
+    public var pixelSize: CGSize {
+        CGSize(width: pixelWidth, height: pixelHeight)
+    }
+}
+
+public enum ImageFetchFailure: Sendable, Equatable {
+    case invalidURL
+    case blockedByPolicy(URLSafetyPolicy.Rejection)
+    /// 明确不存在。
+    case notFound
+    /// 其余非 2xx。
+    case httpStatus(Int)
+    case payloadTooLarge(limit: Int)
+    /// 传输层问题：离线、超时、中断、5xx、429。这几类才值得重试。
+    case transport(TransportFailure)
+    /// 明文 http 被系统的传输安全策略拒了。它不是网络问题，重试多少次都一样，
+    /// 所以单列一条——混进 `transport` 会被无谓地重试三次，文案也会变成误导人的「连接中断」。
+    case insecureConnectionBlocked
+    case decodeFailed
+
+    public enum TransportFailure: Sendable, Equatable {
+        case offline
+        case timedOut
+        case interrupted
+        case serverUnavailable
+        case rateLimited
+    }
+
+    public var isRetryable: Bool {
+        switch self {
+        case .transport, .httpStatus(429), .httpStatus(500...599):
+            return true
+        case .invalidURL, .blockedByPolicy, .notFound, .httpStatus, .payloadTooLarge,
+             .insecureConnectionBlocked, .decodeFailed:
+            return false
+        }
+    }
+
+    /// 面向用户的短句，不是裸状态码（U5）。
+    public var shortDescription: String {
+        switch self {
+        case .invalidURL: "地址无效"
+        case .blockedByPolicy: "地址不被允许"
+        case .notFound: "内容不存在"
+        case .httpStatus(let code): "服务器返回 \(code)"
+        case .payloadTooLarge: "内容太大"
+        case .transport(.offline): "网络不可用"
+        case .transport(.timedOut): "请求超时"
+        case .transport(.interrupted): "连接中断"
+        case .transport(.serverUnavailable): "服务器暂不可用"
+        case .transport(.rateLimited): "请求太频繁"
+        case .insecureConnectionBlocked: "只能用 HTTPS 地址"
+        case .decodeFailed: "无法解析"
+        }
+    }
+}
+
+/// 取一张图。协议放在核心（纯值类型），实现留在 App。
+public protocol ImageFetching: Sendable {
+    func fetch(_ url: URL, targetPixel: Int) async -> ImageFetchOutcome
+}
+
+extension ImageFetchFailure {
+
+    /// 把 `URLError` 的码翻成失败分类。
+    ///
+    /// 翻译逻辑放在核心而不是 App 的接线里，是因为它是纯判断、每一项都能被断言；
+    /// 留在 `URLSession` 旁边就只剩「上线后才发现 -1005 被当成可重试」这种发现方式。
+    public init(urlErrorCode code: Int) {
+        switch code {
+        case NSURLErrorNotConnectedToInternet,
+             NSURLErrorNetworkConnectionLost,
+             NSURLErrorCannotConnectToHost,
+             NSURLErrorCannotFindHost,
+             NSURLErrorDNSLookupFailed,
+             NSURLErrorDataNotAllowed,
+             NSURLErrorInternationalRoamingOff:
+            self = .transport(.offline)
+        case NSURLErrorTimedOut:
+            self = .transport(.timedOut)
+        case NSURLErrorAppTransportSecurityRequiresSecureConnection,
+             NSURLErrorSecureConnectionFailed:
+            // 重试不会让它变好：要么换 https，要么这条候选就只能落失败。
+            self = .insecureConnectionBlocked
+        case NSURLErrorCancelled:
+            self = .transport(.interrupted)
+        default:
+            self = .transport(.interrupted)
+        }
+    }
+}
+
+// MARK: - 预算
+
+/// 取图的硬数字都收在这一个地方，避免图片分支与非图片分支各有一套口径。
+public enum ImageFetchBudget {
+
+    /// 单个候选的响应体上限。图片与非图片共用同一个值：非图片要整包落盘才能出缩略图（U6），
+    /// 给它另一套阈值只会让两条路径的口径漂移。超出即落为失败，不把整个响应读进内存。
+    public static let maxResponseBytes = 16 * 1024 * 1024
+
+    /// 同时在飞的解码数（KTD10）。可见 1 + 预取 2，正好等于它。
+    public static let maxConcurrentDecodes = 3
+
+    public static let requestTimeout: TimeInterval = 15
+    public static let resourceTimeout: TimeInterval = 30
+    public static let maxRedirects = 5
+
+    /// 声明的 `Content-Length` 是否仍在预算内。App 侧据此在读字节之前就放弃。
+    public static func allows(declaredLength: Int64) -> Bool {
+        declaredLength <= Int64(maxResponseBytes)
+    }
+
+    /// 已经读到的字节数是否仍在预算内。分块读取时每一块都要过这一关。
+    public static func allows(receivedBytes: Int) -> Bool {
+        receivedBytes <= maxResponseBytes
+    }
+}
+
+// MARK: - 重试
+
+/// 重试策略。时钟由外部注入，所以退避可以在测试里瞬间走完，不必真等 6 秒。
+public struct RetryPolicy: Sendable {
+
+    /// 三次重试，约 0.6 / 1.8 / 4 秒。首次请求失败之后才开始算，所以最多四次请求。
+    public let delays: [Duration]
+
+    public init(delays: [Duration] = [.milliseconds(600), .milliseconds(1800), .milliseconds(4000)]) {
+        self.delays = delays
+    }
+
+    public static let standard = RetryPolicy()
+
+    /// 最多允许的请求次数：首次一次，加上每个退避一次。
+    public var maxAttempts: Int { delays.count + 1 }
+
+    /// `completedAttempts` 是「已经白跑了几次」，从 1 开始。
+    public func shouldRetry(after failure: ImageFetchFailure, completedAttempts: Int) -> Bool {
+        failure.isRetryable && completedAttempts < maxAttempts
+    }
+
+    /// 第 `attempt` 次失败之后该等多久。`attempt` 从 1 开始。
+    public func delay(afterAttempt attempt: Int) -> Duration? {
+        guard attempt >= 1, attempt <= delays.count else { return nil }
+        return delays[attempt - 1]
+    }
+}
+
+/// 可注入的时钟。生产用真实的 `Task.sleep`，测试用记录型实现。
+public protocol BackoffClock: Sendable {
+    func sleep(for duration: Duration) async
+}
+
+public struct LiveBackoffClock: BackoffClock {
+    public init() {}
+    public func sleep(for duration: Duration) async {
+        try? await Task.sleep(for: duration)
+    }
+}
+
+// MARK: - 缓存
+
+/// 缓存键。目标像素是键的一部分——同一张图在 375 与 1024 下是两份不同大小的缓存。
+public struct ImageCacheKey: Hashable, Sendable {
+    public let url: URL
+    public let targetPixel: Int
+
+    public init(url: URL, targetPixel: Int) {
+        self.url = url
+        self.targetPixel = targetPixel
+    }
+}
+
+/// 缓存预算。抄公式不抄数值（KTD10）：单图成本取实测字节数，
+/// 上限 = 单图成本 ×（可见 + 预取），夹在 48MB 与 96MB 之间。
+public struct ImageCacheBudget: Sendable {
+    public let costLimit: Int
+    public let countLimit: Int
+
+    public static let lowerBoundBytes = 48 * 1024 * 1024
+    public static let upperBoundBytes = 96 * 1024 * 1024
+
+    public init(perImageByteCost: Int, visibleCount: Int = 1, prefetchCount: Int = 2) {
+        let perImage = max(perImageByteCost, 1)
+        let slots = max(visibleCount, 1) + max(prefetchCount, 0)
+        let raw = perImage * slots
+        self.costLimit = min(max(raw, Self.lowerBoundBytes), Self.upperBoundBytes)
+        self.countLimit = max(slots * 3, 8)
+    }
+}
+
+/// 按实测字节记账的图缓存。
+///
+/// 不用 `NSCache`：它的淘汰时机与成本计算都在系统手里，账目既测不了也不单调。
+/// 这里的契约是可断言的——同一个键重复写入不重复计入，超限时淘汰最久未用的那张。
+public actor ImageCache {
+
+    private struct Entry {
+        var image: DecodedImage
+        var lastUsed: UInt64
+    }
+
+    private var entries: [ImageCacheKey: Entry] = [:]
+    private var tick: UInt64 = 0
+
+    public let costLimit: Int
+    public let countLimit: Int
+    public private(set) var totalCost: Int = 0
+
+    public init(costLimit: Int, countLimit: Int) {
+        self.costLimit = max(costLimit, 1)
+        self.countLimit = max(countLimit, 1)
+    }
+
+    public init(budget: ImageCacheBudget) {
+        self.init(costLimit: budget.costLimit, countLimit: budget.countLimit)
+    }
+
+    public var count: Int { entries.count }
+
+    public func image(forKey key: ImageCacheKey) -> DecodedImage? {
+        guard var entry = entries[key] else { return nil }
+        tick &+= 1
+        entry.lastUsed = tick
+        entries[key] = entry
+        return entry.image
+    }
+
+    /// 写入。同一个键再写一次只更新内容与使用时刻，成本不重复计入。
+    public func insert(_ image: DecodedImage, forKey key: ImageCacheKey) {
+        tick &+= 1
+        if let existing = entries[key] {
+            totalCost -= existing.image.byteCost
+        }
+        entries[key] = Entry(image: image, lastUsed: tick)
+        totalCost += image.byteCost
+        evictOverflow(protecting: key)
+    }
+
+    public func removeAll() {
+        entries.removeAll()
+        totalCost = 0
+    }
+
+    /// 刚写入的那张无论如何留着——否则一张图就超限时会把刚下完的东西立刻扔掉，
+    /// 滚动一回又要重下一遍。
+    private func evictOverflow(protecting protected: ImageCacheKey) {
+        while (totalCost > costLimit || entries.count > countLimit), entries.count > 1 {
+            let victim = entries
+                .filter { $0.key != protected }
+                .min { $0.value.lastUsed < $1.value.lastUsed }?
+                .key
+            guard let victim else { break }
+            totalCost -= entries[victim]?.image.byteCost ?? 0
+            entries[victim] = nil
+        }
+    }
+}
+
+// MARK: - 管线
+
+/// 取图管线的唯一入口：缓存命中、去重、重试、取消顺序都在这里。
+///
+/// 顺序是被要求写死的（U5）：**结果先写缓存，再检查取消**。离屏时才下完的图不该白白浪费，
+/// 而「取消」只影响要不要把它交给调用方，不影响它值不值得留下。
+public actor ImagePipeline {
+
+    private struct Slot {
+        let task: Task<ImageFetchOutcome, Never>
+        let generation: Int
+    }
+
+    private let fetcher: any ImageFetching
+    private let cache: ImageCache
+    private let policy: RetryPolicy
+    private let clock: any BackoffClock
+    private let urlPolicy: URLSafetyPolicy
+
+    private var inFlight: [ImageCacheKey: Slot] = [:]
+    private var generations: [ImageCacheKey: Int] = [:]
+
+    public init(
+        fetcher: any ImageFetching,
+        cache: ImageCache,
+        policy: RetryPolicy = .standard,
+        clock: any BackoffClock = LiveBackoffClock(),
+        urlPolicy: URLSafetyPolicy = .default
+    ) {
+        self.fetcher = fetcher
+        self.cache = cache
+        self.policy = policy
+        self.clock = clock
+        self.urlPolicy = urlPolicy
+    }
+
+    /// 只在缓存里找，不发请求。用来判断「重新可见时是否已经有图」。
+    public func cachedImage(for url: URL, targetPixel: Int) async -> DecodedImage? {
+        await cache.image(forKey: ImageCacheKey(url: url, targetPixel: targetPixel))
+    }
+
+    public func image(for url: URL, targetPixel: Int) async -> ImageFetchOutcome {
+        let key = ImageCacheKey(url: url, targetPixel: max(targetPixel, 1))
+
+        // 纵深防御：候选 URL 来自调用方，进管线之前再判一次，不依赖上游分类没出错。
+        let verdict = urlPolicy.validate(url)
+        guard verdict.isAllowed else {
+            if case .rejected(let rejection) = verdict { return .failed(.blockedByPolicy(rejection)) }
+            return .failed(.invalidURL)
+        }
+
+        if let cached = await cache.image(forKey: key) {
+            return .image(cached)
+        }
+
+        let slot: Slot
+        if let existing = inFlight[key] {
+            slot = existing
+        } else {
+            let generation = (generations[key] ?? 0) + 1
+            generations[key] = generation
+            let task = Task<ImageFetchOutcome, Never> { [fetcher, policy, clock] in
+                await Self.fetchWithRetry(
+                    url: key.url,
+                    targetPixel: key.targetPixel,
+                    fetcher: fetcher,
+                    policy: policy,
+                    clock: clock
+                )
+            }
+            slot = Slot(task: task, generation: generation)
+            inFlight[key] = slot
+        }
+
+        let outcome = await slot.task.value
+
+        // 只清掉自己那一代，别把后来者新建的请求从表里抹掉（两处并发时后收尾的那一方会撞上）。
+        if inFlight[key]?.generation == slot.generation {
+            inFlight[key] = nil
+            generations[key] = nil
+        }
+
+        if let image = outcome.asImage {
+            await cache.insert(image, forKey: key)
+        }
+
+        // 先落缓存，再看取消。
+        if Task.isCancelled { return .cancelled }
+        return outcome
+    }
+
+    public var inFlightCount: Int { inFlight.count }
+
+    private static func fetchWithRetry(
+        url: URL,
+        targetPixel: Int,
+        fetcher: any ImageFetching,
+        policy: RetryPolicy,
+        clock: any BackoffClock
+    ) async -> ImageFetchOutcome {
+        var attempt = 1
+        while true {
+            let outcome = await fetcher.fetch(url, targetPixel: targetPixel)
+            guard case .failed(let failure) = outcome,
+                  policy.shouldRetry(after: failure, completedAttempts: attempt),
+                  let delay = policy.delay(afterAttempt: attempt)
+            else { return outcome }
+            attempt += 1
+            // 重试期间保持骨架，而不是闪一下错误再自动恢复：这里不派发任何中间态。
+            await clock.sleep(for: delay)
+            if Task.isCancelled { return .cancelled }
+        }
+    }
+}
+
+// MARK: - 预取
+
+/// 预取范围。
+///
+/// 两条限制都在这里：焦点两侧各一张（可见 1 + 预取 2 = 并发上限 3），
+/// 以及**已知是「非图片」的候选不预取**——它们要整包落盘才能出缩略图（U6），
+/// 十几条视频的批次在蜂窝网络下会先吃掉几百 MB 才轮到第一张。
+public struct PrefetchPolicy: Sendable {
+
+    public let radius: Int
+    public let maxConcurrent: Int
+
+    public init(radius: Int = 1, maxConcurrent: Int = ImageFetchBudget.maxConcurrentDecodes) {
+        self.radius = max(radius, 0)
+        self.maxConcurrent = max(maxConcurrent, 1)
+    }
+
+    public static let standard = PrefetchPolicy()
+
+    /// 该预取哪几张（0-based，按距离由近到远，再按下标由小到大）。
+    /// 文本候选与 `knownNonImage` 里的候选都会被剔掉。
+    public func prefetchIndices(
+        focus: Int,
+        candidates: [PreviewCandidate],
+        knownNonImage: Set<Int> = []
+    ) -> [Int] {
+        guard !candidates.isEmpty, radius > 0 else { return [] }
+        let clampedFocus = min(max(focus, 0), candidates.count - 1)
+        var result: [Int] = []
+        for distance in 1...radius {
+            for index in [clampedFocus - distance, clampedFocus + distance] {
+                guard candidates.indices.contains(index) else { continue }
+                guard !knownNonImage.contains(index) else { continue }
+                guard candidates[index].remoteURL != nil else { continue }
+                result.append(index)
+                if result.count >= maxConcurrent { return result }
+            }
+        }
+        return result
+    }
+}
