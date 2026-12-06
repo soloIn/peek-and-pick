@@ -61,4 +61,28 @@ struct PickerLayout: Equatable {
         }
         return "第 \(current) 项，共 \(presented.loadedCount) 项"
     }
+
+    /// 容器级「上一张 / 下一张」的落点。`nil` 表示原地不动。
+    ///
+    /// 从尾部状态卡往回走是这里最容易漏的一格：KTD7 放弃 `TabView(.page)` 之后
+    /// 这两个动作要自己补，而补完之后只在 `.candidate` 里算下标，
+    /// 读屏用户滑到末尾就再也回不到最后一张候选。
+    func page(steppingFrom current: Page?, by delta: Int) -> Page? {
+        guard delta != 0 else { return nil }
+        switch current ?? initialPage {
+        case .candidate(let index):
+            let target = index + delta
+            if pages.indices.contains(target), case .candidate = pages[target] {
+                return .candidate(target)
+            }
+            if delta > 0, target == pages.count - 1 {
+                return .tail
+            }
+            return nil
+        case .tail:
+            // 尾部状态卡不占序号，往回一步落在最后一张候选上。
+            let last = pages.count - 2
+            return delta < 0 && last >= 0 ? .candidate(last) : nil
+        }
+    }
 }

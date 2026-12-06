@@ -13,10 +13,18 @@ struct CardView: View {
     let position: Int
     let total: Int
     let state: ImageLoader.State
-    let onSelect: () -> Void
-    let onRetry: () -> Void
+    /// 传 `nil` 表示这张卡不接受点选——确认屏就是这种：它已经是被选中的那一步。
+    /// 之前传的是空闭包，于是卡片仍带着「按钮」特征和具名「选择」动作，双击毫无反应。
+    let onSelect: (() -> Void)?
+    /// 传 `nil` 表示这一层不给重试入口——确认屏就不给，那里再点重试没有意义。
+    /// 之前传的是空闭包，于是失败卡上画出了一个按了什么都不发生的按钮。
+    let onRetry: (() -> Void)?
 
     var body: some View {
+        interactive(card)
+    }
+
+    private var card: some View {
         VStack(spacing: 12) {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -33,17 +41,34 @@ struct CardView: View {
         .padding(.vertical, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.secondarySystemBackground))
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onSelect)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(candidate.accessibilityLabel(position: position, total: total))
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction { onSelect() }
-        .accessibilityAction(named: Text("选择")) { onSelect() }
-        .accessibilityActions {
-            if case .failed = state {
-                Button("重试") { onRetry() }
-            }
+    }
+
+    /// 点选与它的读屏等价物只在真的有动作时才挂上去。
+    /// 「按不动的按钮」比「读成一张卡」更糟：前者会让读屏给出一个必然无效的转子动作。
+    @ViewBuilder
+    private func interactive<Content: View>(_ content: Content) -> some View {
+        if let onSelect {
+            content
+                .contentShape(Rectangle())
+                .onTapGesture(perform: onSelect)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(candidate.accessibilityLabel(position: position, total: total))
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { onSelect() }
+                .accessibilityAction(named: Text("选择")) { onSelect() }
+                .accessibilityActions { retryAction }
+        } else {
+            content
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(candidate.accessibilityLabel(position: position, total: total))
+                .accessibilityActions { retryAction }
+        }
+    }
+
+    @ViewBuilder
+    private var retryAction: some View {
+        if case .failed = state, let onRetry {
+            Button("重试") { onRetry() }
         }
     }
 
@@ -138,10 +163,13 @@ struct CardView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
             // 失败卡仍然可以被选中——调用方可能在别处能处理它（AE5）。
-            Button("重试", action: onRetry)
-                .buttonStyle(.bordered)
-                // 读屏走卡片上的具名动作，不在这里重复一个可聚焦元素。
-                .accessibilityHidden(true)
+            // 只有真正能重试的那一层才画这个按钮。
+            if let onRetry {
+                Button("重试", action: onRetry)
+                    .buttonStyle(.bordered)
+                    // 读屏走卡片上的具名动作，不在这里重复一个可聚焦元素。
+                    .accessibilityHidden(true)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

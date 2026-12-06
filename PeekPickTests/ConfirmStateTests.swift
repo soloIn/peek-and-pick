@@ -44,27 +44,19 @@ struct ConfirmStateTests {
         #expect(selection.title == "第 4 张")
     }
 
-    @Test("「重选」不动会话：屏幕仍是选择器，停留位置也没变（AE6）")
-    func reselectKeepsSession() async {
-        let (store, token) = storeWithSession(count: 5)
+    /// 断言的是「会话存下的焦点 → 重选时恢复到的位置」这条桥，而不是把刚写进去的值读回来。
+    /// 原来的写法先 `updateFocus(2)` 再 `#expect(focusedIndex == 2)`，删掉 `updateFocus` 的实现
+    /// 也照样通过——它证的是自己，不是行为。
+    @Test("重选回到原来的位置：焦点由会话记住，再由布局还原（AE6）")
+    func focusIsRestoredOnReselect() {
+        let (store, _) = storeWithSession(count: 5)
         store.updateFocus(candidateIndex: 2, isOnTailCard: false)
 
-        // 重选只是关掉确认态，不碰会话表——所以这里什么都不该发生。
-        #expect(store.presented != nil)
-        #expect(store.presented?.focusedIndex == 2)
-        #expect(store.presented?.candidates.count == 5)
-
-        // 仍然可以正常选出结果：会话没被重选动作弄坏。
-        let waiting = Task { await store.waitForSelection(token: token) }
-        #expect(store.pick(candidateIndex: 2))
-        let outcome = await waiting.value
-        #expect(outcome == .picked(PickedSelection(
-            content: "https://example.com/3.jpg",
-            sessionOrdinal: 3,
-            batchOrdinal: 3,
-            passthroughID: "id-3",
-            title: "第 3 张"
-        )))
+        guard let presented = store.presented else {
+            Issue.record("会话不该在这一步消失")
+            return
+        }
+        #expect(PickerLayout(presented: presented).initialPage == .candidate(2))
     }
 
     @Test("取消 → 返回取消状态与原因（AE8）")

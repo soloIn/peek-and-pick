@@ -45,48 +45,63 @@ struct PeekPickChooseIntent: AppIntent {
         }
     }
 
-    func perform() async throws -> some IntentResult & ReturnsValue<ChooseResultEntity> & ProvidesDialog {
+    /// 六个参数到一次请求的装配。单独抽出来是因为这是名称、透传标识与会话标识
+    /// 唯一被对位的地方：把 `titles` 与 `passthroughIDs` 写反、或把会话标识写死空串，
+    /// 快捷指令就会拿到错的名称与标识，而界面上看不出任何异常。
+    func makeRequest() -> SessionStore.BatchRequest {
         let models = CandidateBatch.build(
             rawItems: candidates,
             titles: titles ?? [],
             passthroughIDs: passthroughIDs ?? []
         )
-        let request = SessionStore.BatchRequest(
+        return SessionStore.BatchRequest(
             candidates: models,
             sessionIdentifier: sessionIdentifier ?? "",
             hasMore: hasMore,
             title: windowTitle
         )
+    }
 
-        // KTD3：会话与挂起句柄先落表，再去请求前台。反过来写，根视图在前台上台那一刻
-        // 会读到空表，首帧必然先闪一下空态。
-        let install = await SessionStore.shared.install(request)
+    func perform() async throws -> some IntentResult & ReturnsValue<ChooseResultEntity> & ProvidesDialog {
+        let request = makeRequest()
 
-        switch install {
+        let outcome = await resolve(request)
+        PickerLog.logger(.intent).notice(
+            "\(PickerLog.milestone(PickerLog.describe(outcome), isForeground: systemContext.currentMode == .foreground), privacy: .public) count=\(candidates.count, privacy: .public) hasMore=\(hasMore, privacy: .public)"
+        )
+        return .result(value: ChooseResultEntity(outcome: outcome), dialog: Self.dialog(for: outcome))
+    }
+
+    /// `perform()` 的可测内里：装会话、必要时请求前台、等用户决定。
+    ///
+    /// 单独抽出来是因为 `perform()` 的返回类型不透明——测试既拿不到 `.value` 也拿不到
+    /// dialog，于是「空批次返回取消」「未知会话返回取消」这两条只有副作用可断言，
+    /// 返回 `.picked`、原因变成 `userCancelled`、文案退化都不会让测试变红。
+    /// `store` 可注入，是为了让测试用新实例而不是共用的 `.shared`。
+    ///
+    /// KTD3：会话与挂起句柄先落表，再去请求前台。反过来写，根视图在前台上台那一刻
+    /// 会读到空表，首帧必然先闪一下空态。
+    @MainActor
+    func resolve(
+        _ request: SessionStore.BatchRequest,
+        using store: SessionStore = .shared
+    ) async -> PickOutcome {
+        switch store.install(request) {
         case .immediate(let outcome):
             // 空初始批次、认不出的会话标识：连前台都不必请求。
-            PickerLog.logger(.intent).notice(
-                "\(PickerLog.milestone(PickerLog.describe(outcome), isForeground: systemContext.currentMode == .foreground), privacy: .public)"
-            )
-            return .result(value: ChooseResultEntity(outcome: outcome), dialog: Self.dialog(for: outcome))
+            return outcome
 
         case .presenting(let token):
-            let startedInForeground = systemContext.currentMode == .foreground
-            PickerLog.logger(.intent).notice(
-                "\(PickerLog.milestone("intent installed", isForeground: startedInForeground), privacy: .public) count=\(candidates.count, privacy: .public) hasMore=\(hasMore, privacy: .public)"
-            )
-            if !startedInForeground {
+            if systemContext.currentMode != .foreground {
                 do {
                     // alwaysConfirm 传 true 会无条件要求一次系统确认，那不是我们要的。
                     try await continueInForeground(alwaysConfirm: false)
                 } catch {
-                    await SessionStore.shared.settleAsCancelled(token: token, reason: .foregroundUnavailable)
-                    let outcome = PickOutcome.cancelled(.foregroundUnavailable)
-                    return .result(value: ChooseResultEntity(outcome: outcome), dialog: Self.dialog(for: outcome))
+                    store.settleAsCancelled(token: token, reason: .foregroundUnavailable)
+                    return .cancelled(.foregroundUnavailable)
                 }
             }
-            let outcome = await SessionStore.shared.waitForSelection(token: token)
-            return .result(value: ChooseResultEntity(outcome: outcome), dialog: Self.dialog(for: outcome))
+            return await store.waitForSelection(token: token)
         }
     }
 

@@ -21,9 +21,6 @@ struct ChooseResultEntity: TransientAppEntity {
     var sessionID: String = ""
     /// 取消的原因；非取消状态为 nil。
     var cancelReason: CancelReasonValue?
-    /// 是否已经取完所有批次。
-    var isExhausted: Bool = false
-
     /// `TransientAppEntity` 要求的无参初始化。系统用它把实体从元数据里重建出来。
     init() {}
 
@@ -34,8 +31,7 @@ struct ChooseResultEntity: TransientAppEntity {
         batchOrdinal: Int?,
         passthroughID: String,
         sessionID: String,
-        cancelReason: CancelReasonValue?,
-        isExhausted: Bool
+        cancelReason: CancelReasonValue?
     ) {
         self.status = status
         self.content = content
@@ -44,7 +40,6 @@ struct ChooseResultEntity: TransientAppEntity {
         self.passthroughID = passthroughID
         self.sessionID = sessionID
         self.cancelReason = cancelReason
-        self.isExhausted = isExhausted
     }
 
     var displayRepresentation: DisplayRepresentation {
@@ -65,7 +60,7 @@ struct ChooseResultEntity: TransientAppEntity {
 
 extension ChooseResultEntity {
 
-    init(outcome: PickOutcome, isExhausted: Bool = false) {
+    init(outcome: PickOutcome) {
         switch outcome {
         case .picked(let selection):
             self.init(
@@ -75,8 +70,7 @@ extension ChooseResultEntity {
                 batchOrdinal: selection.batchOrdinal,
                 passthroughID: selection.passthroughID,
                 sessionID: "",
-                cancelReason: nil,
-                isExhausted: isExhausted
+                cancelReason: nil
             )
         case .cancelled(let reason):
             self.init(
@@ -86,8 +80,7 @@ extension ChooseResultEntity {
                 batchOrdinal: nil,
                 passthroughID: "",
                 sessionID: "",
-                cancelReason: CancelReasonValue(reason),
-                isExhausted: isExhausted
+                cancelReason: CancelReasonValue(reason)
             )
         case .needsMore(let sessionID):
             self.init(
@@ -97,8 +90,7 @@ extension ChooseResultEntity {
                 batchOrdinal: nil,
                 passthroughID: "",
                 sessionID: sessionID,
-                cancelReason: nil,
-                isExhausted: false
+                cancelReason: nil
             )
         }
     }
@@ -132,16 +124,16 @@ enum CancelReasonValue: String, AppEnum {
 
     static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "取消原因")
 
-    static let caseDisplayRepresentations: [CancelReasonValue: DisplayRepresentation] = [
-        .userCancelled: DisplayRepresentation(title: "用户取消"),
-        .superseded: DisplayRepresentation(title: "被新调用接管"),
-        .systemCancelled: DisplayRepresentation(title: "被系统中断"),
-        .timedOut: DisplayRepresentation(title: "等待超时"),
-        .unknownSession: DisplayRepresentation(title: "未知会话"),
-        .emptyInitialBatch: DisplayRepresentation(title: "无候选项"),
-        .foregroundUnavailable: DisplayRepresentation(title: "无法打开界面"),
-        .noPresenter: DisplayRepresentation(title: "界面不可用"),
-    ]
+    /// 从 `displayText` 派生，不另抄一份。
+    ///
+    /// 抄两份的代价不是风格问题：字典那张不被编译器穷尽检查，新增第九个原因会静默丢掉
+    /// 展示表示；只改一张表则同一个原因在快捷指令参数 UI 与 dialog 里显示不同文案，
+    /// 而这两处在同一次运行里都会给用户看到。
+    static let caseDisplayRepresentations: [CancelReasonValue: DisplayRepresentation] = Dictionary(
+        uniqueKeysWithValues: allCases.map {
+            ($0, DisplayRepresentation(title: "\($0.displayText)"))
+        }
+    )
 
     init(_ reason: PickCancelReason) {
         switch reason {

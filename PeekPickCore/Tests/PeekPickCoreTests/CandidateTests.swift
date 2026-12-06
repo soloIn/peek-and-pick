@@ -45,6 +45,19 @@ struct CandidateClassificationTests {
             "http://localhost./a.jpg",
             "http://[::1]/a.jpg",
             "http://[::ffff:127.0.0.1]/a.jpg",
+            // 同一地址的合法压缩写法：漏掉它们，回环判定就只认字面量。
+            "http://[0::1]/a.jpg",
+            "http://[00::1]/a.jpg",
+            "http://[::0:1]/a.jpg",
+            "http://[0:0:0:0:0:0:0:1]/a.jpg",
+            "http://[0000:0000:0000:0000:0000:0000:0000:0001]/a.jpg",
+            "http://[::ffff:7f00:1]/a.jpg",
+            // 点分尾巴的写法：`::0.0.0.1` 就是 `::1`，拿「IPv4 0.0.0.1 不是回环」去判会放行。
+            "http://[::0.0.0.1]/a.jpg",
+            "http://[0:0:0:0:0:0:0.0.0.1]/a.jpg",
+            "http://[::0.0.0.1]:8080/a.jpg",
+            "http://[::127.0.0.1]/a.jpg",
+            "http://[0:0:0:0:0:ffff:127.0.0.1]/a.jpg",
         ]
     )
     func loopbackVariantsRejected(raw: String) {

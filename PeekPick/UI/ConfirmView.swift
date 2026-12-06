@@ -34,8 +34,10 @@ struct ConfirmView: View {
                 total: total,
                 state: state,
                 // 确认态上再点卡片没有任何含义：这里已经是被选中的那一步。
-                onSelect: {},
-                onRetry: {}
+                // 传 nil 而不空闭包，卡片才不会带着「按不动的按钮」特征被读出来。
+                onSelect: nil,
+                // 这一层没有取图能力，也就没有重试可给：传 nil，卡片不画那个按钮。
+                onRetry: nil
             )
             .accessibilitySortPriority(3)
 

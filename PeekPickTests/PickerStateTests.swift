@@ -186,4 +186,39 @@ struct PickerStateTests {
         let outcome = await waiting.value
         #expect(outcome == .cancelled(.userCancelled))
     }
+
+    // MARK: 容器级翻页
+
+    /// KTD7 放弃 `TabView(.page)` 之后，容器级「上一张 / 下一张」要自己补。
+    /// 补的时候最容易漏的就是从尾部状态卡往回走这一格——漏了，读屏用户滑到末尾
+    /// 就再也回不到最后一张候选，只能逐卡拉焦点过去。
+    @Test("从尾部状态卡按「上一张」回到最后一张候选")
+    func steppingBackFromTail() {
+        let layout = PickerLayout(presented: presented(count: 12))
+        #expect(layout.page(steppingFrom: .tail, by: -1) == .candidate(11))
+        // 尾卡已经是最末一格，「下一张」原地不动。
+        #expect(layout.page(steppingFrom: .tail, by: 1) == nil)
+    }
+
+    @Test("最后一张候选再「下一张」进入尾部状态卡，不是原地不动")
+    func steppingForwardIntoTail() {
+        let layout = PickerLayout(presented: presented(count: 12))
+        #expect(layout.page(steppingFrom: .candidate(11), by: 1) == .tail)
+        #expect(layout.page(steppingFrom: .candidate(5), by: 1) == .candidate(6))
+    }
+
+    @Test("两端越界时原地不动")
+    func steppingStopsAtEnds() {
+        let layout = PickerLayout(presented: presented(count: 12))
+        #expect(layout.page(steppingFrom: .candidate(0), by: -1) == nil)
+        #expect(layout.page(steppingFrom: .candidate(6), by: 0) == nil)
+    }
+
+    /// 空批次不会呈现选择器，但布局仍要能算出来且不越界（尾卡是唯一一页）。
+    @Test("没有候选项时尾卡上翻页原地不动")
+    func steppingWithNoCandidates() {
+        let layout = PickerLayout(presented: presented(count: 0))
+        #expect(layout.page(steppingFrom: .tail, by: -1) == nil)
+        #expect(layout.page(steppingFrom: .tail, by: 1) == nil)
+    }
 }

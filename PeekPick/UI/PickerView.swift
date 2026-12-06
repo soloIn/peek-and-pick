@@ -37,24 +37,54 @@ struct PickerView: View {
                 title: layout.title,
                 positionText: layout.positionText,
                 positionAccessibilityLabel: layout.positionAccessibilityLabel,
-                onCancel: { store.cancelByUser() }
+                onCancel: {
+                    // 用户的每个动作都算交互：这就是 R2a 说的「无交互超时」里的那个「交互」。
+                    store.noteInteraction()
+                    store.cancelByUser()
+                }
             )
             pager
         }
         .background(Color(.systemBackground))
         .fullScreenCover(item: $confirmTarget) { target in
-            ConfirmView(
-                title: layout.title,
-                positionText: layout.positionText,
-                positionAccessibilityLabel: layout.positionAccessibilityLabel,
-                candidate: presented.candidates[target.index],
-                position: target.index + 1,
-                total: presented.loadedCount,
-                state: images.state(for: target.index),
-                onReturnToShortcut: { store.pick(candidateIndex: target.index) },
-                onReselect: { confirmTarget = nil },
-                onCancel: { store.cancelByUser() }
-            )
+            // 会话被新调用抢占时，这个下标来自旧会话的快照，而 `presented` 已经换了。
+            // 越界说明新批次更短，收掉即可；长度够也不代表还是同一张卡——
+            // `RootView` 的 `.id(sessionKey)` 已经让整个选择器随会话重建，这里只是最后一道。
+            if presented.candidates.indices.contains(target.index) {
+                ConfirmView(
+                    title: layout.title,
+                    positionText: layout.positionText,
+                    positionAccessibilityLabel: layout.positionAccessibilityLabel,
+                    candidate: presented.candidates[target.index],
+                    position: target.index + 1,
+                    total: presented.loadedCount,
+                    state: images.state(for: target.index),
+                    onReturnToShortcut: {
+                        store.noteInteraction()
+                        store.pick(candidateIndex: target.index)
+                    },
+                    onReselect: {
+                        store.noteInteraction()
+                        confirmTarget = nil
+                    },
+                    onCancel: {
+                        store.noteInteraction()
+                        store.cancelByUser()
+                    }
+                )
+            } else {
+                // 越界只可能是旧快照留下的，直接收掉，不画一个指不到任何卡片的确认屏。
+                Color.clear.onAppear { confirmTarget = nil }
+            }
+        }
+        // 确认屏盖住卡片流时挂表：用户正在看放大的那一张，屏幕上没有任何可滚动的东西，
+        // 这不是「无交互」。少了这一下，读一张大图超过 25 秒就会被判超时、界面直接消失。
+        .onChange(of: confirmTarget?.id) { _, id in
+            if id == nil {
+                store.resumeIdleTimer()
+            } else {
+                store.suspendIdleTimer()
+            }
         }
         .transaction { transaction in
             // 减弱动态效果时，定格动画退化为直接切换。
@@ -116,6 +146,11 @@ struct PickerView: View {
                     // 卡片真正出现在视野里才请求：非图片候选不进预取（U6）。
                     images.load(index: index, candidate: presented.candidates[index])
                 }
+                .onDisappear {
+                    // 划走的卡不再等这一张。少了这一下，`cancel(index:)` 在生产里没有调用方，
+                    // 每张出现过的卡都会把下载跑到完，可见的那张排在已放弃的传输后面。
+                    images.cancel(index: index)
+                }
             }
         case .tail:
             TailCardView(kind: layout.tailKind) {
@@ -133,20 +168,19 @@ struct PickerView: View {
             store.updateFocus(candidateIndex: index, isOnTailCard: false)
             images.load(index: index, candidate: presented.candidates[index])
             images.prefetch(around: index, candidates: presented.candidates)
+            // 位图只留焦点附近这几张：`states` 否则会一路攒到会话结束，
+            // 让缓存预算形同虚设（见 `ImageLoader.trim`）。
+            images.trim(around: index)
         case .tail:
             // 滑到末尾只是停在按钮上：不请求、不交还前台（KTD6）。
             store.updateFocus(candidateIndex: nil, isOnTailCard: true)
+            images.trim(around: presented.candidates.count - 1)
         }
     }
 
     private func step(by delta: Int) {
-        guard case .candidate(let index) = currentPage ?? layout.initialPage else { return }
-        let target = index + delta
-        if presented.candidates.indices.contains(target) {
-            currentPage = .candidate(target)
-        } else if delta > 0, target == presented.candidates.count {
-            currentPage = .tail
-        }
+        guard let next = layout.page(steppingFrom: currentPage, by: delta) else { return }
+        currentPage = next
     }
 }
 

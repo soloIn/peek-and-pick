@@ -304,7 +304,12 @@ final class URLSessionImageFetcher: ImageFetching {
         return request
     }
 
-    private static func classify(
+    /// App 层唯一决定「这张是图 / 非图载荷 / 哪种失败」的地方。
+    ///
+    /// 不设成 `private`：它是纯判断、每一项都能被断言，留在私有里就只剩
+    /// 「上线后才发现 429 被归成了 httpStatus」这种发现方式。
+    /// 核心的 `ImageFetchFailure.init(urlErrorCode:)` 出于同样的理由放在核心。
+    static func classify(
         statusCode: Int,
         mime: String?,
         data: Data,
@@ -450,11 +455,8 @@ final class ImageLoader: ObservableObject {
     /// 状态必须在这里就退回 `idle`：任务被取消之后不会再有 `apply` 来改状态，
     /// 只掐任务的话这张卡会永远停在骨架屏上，滑回来也再不会重取（`load` 只认 `idle`）。
     func cancel(index: Int) {
-        guard let task = tasks[index] else { return }
-        task.cancel()
-        tasks[index] = nil
-        // 让还在飞的那一次失去写回权：它可能已经越过取消检查了。
-        generations[index] = (generations[index] ?? 0) + 1
+        guard tasks[index] != nil else { return }
+        invalidate(index: index)
         if state(for: index) == .loading {
             states[index] = .idle
         }
@@ -467,9 +469,43 @@ final class ImageLoader: ObservableObject {
         generations.removeAll()
         states.removeAll()
         nonImageIndices.removeAll()
+        // KTD10 的硬边界：这一轮的位图不带进下一轮。先取消在飞任务再清缓存，
+        // 否则一个迟到的响应会把刚清掉的东西又插回去（`clearCache` 用代际把这条也堵住了）。
+        let pipeline = self.pipeline
+        Task { await pipeline.clearCache() }
+    }
+
+    /// 只保留焦点附近这几张的解码位图，其余退回 `idle`。
+    ///
+    /// `states` 是真正的显示缓存：它强持有 `DecodedImage`，所以 `ImageCache` 按字节淘汰
+    /// 并不能释放任何内存——被淘汰的那张还在这里被引用着。不修剪的话，翻过多少张就积累多少张：
+    /// 按出货 `targetPixel` 算，一张 3:4 竖图约 4MB，100 张候选浏览到底就是几百 MB，
+    /// 在快捷指令的前台预算里被系统按内存压力杀掉，调用方拿到的是系统错误而不是结构化取消。
+    ///
+    /// `.failed` / `.nonImage` 不动：它们承载用户可见状态、不占像素。被修剪的卡片重新回到
+    /// 视野时会再走一次 `load`，从字节有界的 `ImageCache` 里直接命中，不走网络。
+    func trim(around focus: Int, radius: Int = 2) {
+        let span = max(radius, 0)
+        let keep = (focus - span)...(focus + span)
+        for (index, state) in states where !keep.contains(index) {
+            guard case .image = state else { continue }
+            states[index] = .idle
+            invalidate(index: index)
+        }
     }
 
     // MARK: 内部
+
+    /// 作废一张卡在飞的那一次：掐任务、摘记录、递增代际。
+    ///
+    /// 三步缺一不可，顺序也有意义——只清 `tasks` 而不递增代际，那次迟到回来的响应
+    /// 仍然会把图写回这张卡。取消与修剪都必须走这一处，否则同一段语义要维护两份。
+    private func invalidate(index: Int) {
+        tasks[index]?.cancel()
+        tasks[index] = nil
+        // 让还在飞的那一次失去写回权：它可能已经越过取消检查了。
+        generations[index] = (generations[index] ?? 0) + 1
+    }
 
     private func start(
         index: Int,

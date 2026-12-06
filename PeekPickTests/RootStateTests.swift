@@ -72,7 +72,9 @@ struct RootStateTests {
         #expect(RootMode(presented: store.presented) == .empty)
     }
 
-    @Test("会话收口后重置加载器：状态与在飞任务都不留到下一轮")
+    /// 这条测的是 `ImageLoader.reset()` 本身，不是「会话收口」这条接线——
+    /// 名字原来写成「会话收口后」，读起来像覆盖了抢占路径，其实一路都没碰 SessionStore。
+    @Test("重置加载器：状态与在飞任务都不留到下一轮")
     func loaderResetsOnSettlement() async {
         let fetcher = SilentFetcher()
         let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
@@ -88,5 +90,17 @@ struct RootStateTests {
         await waitUntil { await fetcher.requestCount >= 1 }
         let requests = await fetcher.requestCount
         #expect(requests >= 1)
+    }
+
+    // MARK: 会话切换时要不要丢位图
+
+    /// 判据写成 `newKey == nil` 也能过编译、界面上一眼看不出差别，
+    /// 只有用户会发现新批次第 N 张显示的是上一批的图。这四条钉住它。
+    @Test("换了一轮会话 → 丢位图；同一会话续加载 → 继续用（AE7）")
+    func resetPredicateFollowsSessionChange() {
+        #expect(RootMode.shouldResetImages(from: "A", to: "B"), "抢占后必须丢，哪怕长度够")
+        #expect(RootMode.shouldResetImages(from: "A", to: nil), "收口后回到空态，位图没有留的理由")
+        #expect(RootMode.shouldResetImages(from: nil, to: "A"), "首次上台从头开始")
+        #expect(!RootMode.shouldResetImages(from: "A", to: "A"), "续加载是同一轮，缓存要复用")
     }
 }

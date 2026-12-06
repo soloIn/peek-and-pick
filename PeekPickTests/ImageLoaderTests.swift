@@ -300,4 +300,65 @@ struct ImageLoaderTests {
         #expect(ImageLoader.targetPixel(pointWidth: 0, scale: 3) == 1024)
         #expect(ImageLoader.targetPixel(pointWidth: -10, scale: 2) == 1024)
     }
+
+    /// `states` 强持有解码位图，是真正的显示缓存——它不放手，`ImageCache` 淘汰多少都不释放内存。
+    /// 翻完一批 100 张竖图会攒到几百 MB，在快捷指令的前台预算里被 jetsam 杀掉。
+    @Test("焦点移动后只保留窗口内的位图，其余退回 idle")
+    func trimKeepsRetentionBounded() async {
+        let image = makeImage(200, 200)
+        let fetcher = ScriptedFetcher([.image(image)])
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
+        let candidates = makeCandidates((0..<20).map { "https://example.com/\($0).jpg" })
+
+        for index in 0..<10 {
+            loader.load(index: index, candidate: candidates[index])
+            await waitUntil { loader.state(for: index) == .image(image) }
+        }
+        let loaded = (0..<10).filter { loader.state(for: $0) == .image(image) }.count
+        #expect(loaded == 10, "修剪之前应当都留着")
+
+        loader.trim(around: 9, radius: 2)
+
+        let kept = (0..<10).filter { loader.state(for: $0) == .image(image) }
+        #expect(kept == [7, 8, 9], "只该留下焦点两侧的两张")
+        // 被修剪的那张重新进入视野时要还能再取一次，而不是永远卡在旧结局上。
+        loader.load(index: 0, candidate: candidates[0])
+        await waitUntil { loader.state(for: 0) == .image(image) }
+        #expect(loader.state(for: 0) == .image(image))
+    }
+
+    @Test("修剪不动失败态与非图片态：它们承载用户可见状态、不占像素")
+    func trimLeavesNonPixelStates() async {
+        let fetcher = ScriptedFetcher([.failed(.notFound)])
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
+        let candidates = makeCandidates((0..<10).map { "https://example.com/\($0).jpg" })
+
+        loader.load(index: 0, candidate: candidates[0])
+        await waitUntil { loader.state(for: 0) == .failed(.notFound) }
+
+        loader.trim(around: 9, radius: 1)
+        #expect(loader.state(for: 0) == .failed(.notFound))
+    }
+
+    /// KTD10 的硬边界：缓存上限是软的，「这一轮的图不带进下一轮」是硬的。
+    @Test("会话收口会清掉上一轮的解码缓存，下一轮同 URL 要重新取")
+    func resetAlsoClearsPipelineCache() async {
+        let image = makeImage(200, 200)
+        let fetcher = ScriptedFetcher([.image(image)])
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
+        let candidates = makeCandidates(imageItems)
+
+        loader.load(index: 0, candidate: candidates[0])
+        await waitUntil { loader.state(for: 0) == .image(image) }
+        #expect(await fetcher.requestCount == 1)
+
+        loader.reset()
+        // 给 clearCache 一个执行窗口。
+        for _ in 0..<20 { await Task.yield() }
+
+        loader.load(index: 0, candidate: candidates[0])
+        await waitUntil { loader.state(for: 0) == .image(image) }
+        let count = await fetcher.requestCount
+        #expect(count == 2, "上一轮的位图不该被下一轮直接命中")
+    }
 }

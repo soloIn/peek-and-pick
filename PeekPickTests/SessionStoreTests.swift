@@ -131,6 +131,8 @@ struct SessionStoreTests {
     func inactivityTimeoutSettles() async {
         let store = SessionStore()
         store.idleTimeout = .milliseconds(20)
+        // 上台前是计时的前提：KTD11 量的是「前台无交互」，不是「已安装」。
+        store.applicationDidBecomeActive()
         guard case .presenting(let token) = store.install(request(count: 3)) else {
             Issue.record("首次安装应当呈现")
             return
@@ -140,10 +142,31 @@ struct SessionStoreTests {
         #expect(store.presented == nil)
     }
 
+    /// 安装发生在 `continueInForeground` 之前，用户还停在系统确认弹窗上。
+    /// 那段时间若被计入超时预算，用户 40 秒后才点「打开」就会看到空态，
+    /// 调用方拿到「等待超时」——而他从没看见过一张卡。
+    @Test("还没上台前就不计时：安装后干等不会超时")
+    func timerDoesNotRunBeforeForeground() async {
+        let store = SessionStore()
+        store.idleTimeout = .milliseconds(20)
+        guard case .presenting(let token) = store.install(request(count: 3)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(store.presented != nil, "上台前不该走表")
+        // 上台前之后才开始算。
+        store.applicationDidBecomeActive()
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(store.presented == nil, "上台前之后应当开始计时")
+        _ = store.settleAsCancelled(token: token, reason: .userCancelled)
+    }
+
     @Test("用户有动作会重置计时")
     func interactionPostponesTimeout() async {
         let store = SessionStore()
         store.idleTimeout = .milliseconds(60)
+        store.applicationDidBecomeActive()
         guard case .presenting(let token) = store.install(request(count: 3)) else {
             Issue.record("首次安装应当呈现")
             return
@@ -153,6 +176,42 @@ struct SessionStoreTests {
         try? await Task.sleep(for: .milliseconds(40))
         // 若计时没被重置，这里已经收口了。
         #expect(store.presented != nil)
+        _ = store.settleAsCancelled(token: token, reason: .userCancelled)
+    }
+
+    /// 用户在确认屏上读大图/长文本，屏幕上没有任何可滚动的东西，
+    /// 这不是「无交互」——挂起期间不许收口，退场后计时才恢复。
+    @Test("确认屏挂起期间不计时，退场后恢复")
+    func confirmSheetSuspendsTimer() async {
+        let store = SessionStore()
+        store.idleTimeout = .milliseconds(40)
+        store.applicationDidBecomeActive()
+        guard case .presenting(let token) = store.install(request(count: 3)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        store.suspendIdleTimer()
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(store.presented != nil, "挂起期间不该收口")
+
+        store.resumeIdleTimer()
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(store.presented == nil, "退场后应当重新开始计时")
+        _ = store.settleAsCancelled(token: token, reason: .userCancelled)
+    }
+
+    @Test("离开前台只停表，不收口")
+    func resigningActiveOnlyStopsTimer() async {
+        let store = SessionStore()
+        store.idleTimeout = .milliseconds(20)
+        store.applicationDidBecomeActive()
+        guard case .presenting(let token) = store.install(request(count: 3)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        store.applicationWillResignActive()
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(store.presented != nil, "inactive 不是后台，不该收口")
         _ = store.settleAsCancelled(token: token, reason: .userCancelled)
     }
 

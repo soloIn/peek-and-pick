@@ -94,6 +94,57 @@ actor RecordingClock: BackoffClock {
     var recordedDelays: [Duration] { slept }
 }
 
+/// 记录「这次取图有没有被取消」。
+actor CancellationSpy {
+
+    private var cancelled = false
+
+    var wasCancelled: Bool { cancelled }
+
+    func markCancelled() {
+        cancelled = true
+    }
+}
+
+/// 会响应取消的取图实现：取消时立即结束，并让外面知道它被掐了。
+actor CancellableFetcher: ImageFetching {
+
+    private let gate: FetchGate
+    private let spy: CancellationSpy
+    private let outcome: ImageFetchOutcome
+
+    init(gate: FetchGate, spy: CancellationSpy, outcome: ImageFetchOutcome) {
+        self.gate = gate
+        self.spy = spy
+        self.outcome = outcome
+    }
+
+    func fetch(_ url: URL, targetPixel: Int) async -> ImageFetchOutcome {
+        await gate.markStarted()
+        return await withTaskCancellationHandler {
+            await gate.waitForRelease()
+            return outcome
+        } onCancel: {
+            // 真的传输被掐断时就是这样：系统回调失败，请求就此结束。
+            Task {
+                await spy.markCancelled()
+                await gate.release()
+            }
+        }
+    }
+}
+
+/// 有界轮询：只用在「必须等另一个任务推进到某一步」的地方，不用来等时间。
+func eventually(timeout: Duration = .seconds(2), _ condition: @escaping () async -> Bool) async -> Bool {
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: timeout)
+    while clock.now < deadline {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+    return await condition()
+}
+
 private let sampleURL = URL(string: "https://example.com/a.jpg")!
 
 private func makePipeline(
@@ -441,6 +492,53 @@ struct ImagePipelineTests {
         // 顺序的验收：取消发生在「已写缓存」之后，所以图不该白白丢掉。
         let cached = await pipeline.cachedImage(for: sampleURL, targetPixel: 300)
         #expect(cached != nil)
+    }
+
+
+    // MARK: 取消要真的停掉传输
+
+    /// #6 的回归证据：`slot.task` 是非结构化任务，调用方被取消不会传下去。
+    /// 没有这一下，划走的每张卡都把 16MB 下完，而连接数只有 3——
+    /// 新进入视野的那张排在它们后面，表现为几十秒的骨架屏。
+    @Test("唯一等待方取消后，在飞的那次传输被真的掐掉")
+    func cancelStopsTransferWhenLastWaiterLeaves() async {
+        let gate = FetchGate()
+        let spy = CancellationSpy()
+        let fetcher = CancellableFetcher(gate: gate, spy: spy, outcome: .failed(.notFound))
+        let (pipeline, _) = makePipeline(fetcher: fetcher)
+
+        let task = Task { await pipeline.image(for: sampleURL, targetPixel: 300) }
+        await gate.waitUntilStarted()
+        task.cancel()
+        _ = await task.value
+
+        // 有界等待：真回归时这里给出明确的失败，而不是把测试挂死。
+        let cancelled = await eventually { await spy.wasCancelled }
+        #expect(cancelled, "最后一个等待方走了，传输就该被掐掉")
+    }
+
+    @Test("还有别的等待方时不掐传输：一处划走不该影响另一处")
+    func cancelKeepsTransferWhenAnotherWaiterRemains() async {
+        let gate = FetchGate()
+        let spy = CancellationSpy()
+        let image = makeDecodedImage(width: 200, height: 200)
+        let fetcher = CancellableFetcher(gate: gate, spy: spy, outcome: .image(image))
+        let (pipeline, _) = makePipeline(fetcher: fetcher)
+
+        let first = Task { await pipeline.image(for: sampleURL, targetPixel: 300) }
+        let second = Task { await pipeline.image(for: sampleURL, targetPixel: 300) }
+        await gate.waitUntilStarted()
+        // 两个都挂上等待再取消，否则「只剩一个等待方」的时机不确定。
+        #expect(await eventually { await pipeline.waiterCount == 2 })
+
+        first.cancel()
+        // 先放闸再收尾：传输没被掐时 `first` 要等闸门才结束，反过来会死等。
+        await gate.release()
+
+        let outcome = await second.value
+        #expect(outcome.asImage != nil, "另一个等待方仍应拿到图")
+        #expect(await spy.wasCancelled == false)
+        #expect((await first.value).isCancelled, "被取消的那一方仍应拿到「已取消」")
     }
 
     @Test("同一 URL 的不同目标像素是两份缓存，各请求一次")

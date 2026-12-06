@@ -51,7 +51,6 @@ final class SessionStore: ObservableObject {
 
         var id: String { sessionKey }
         var loadedCount: Int { candidates.count }
-        var total: Int { candidates.count }
         var currentOrdinal: Int? { candidates.isEmpty ? nil : focusedIndex + 1 }
     }
 
@@ -81,7 +80,13 @@ final class SessionStore: ObservableObject {
     /// 25 秒是过渡值，U1 得出预算结论后收敛。
     var idleTimeout: Duration = .seconds(25)
 
-    private(set) var lastSettlementReason: PickCancelReason?
+    /// 计时器只在「已在台前、且用户没在确认屏上」时才走。
+    ///
+    /// 少了前一个条件就是 KTD11 说反了：安装发生在 `continueInForeground` 之前，
+    /// 用户还停在系统确认弹窗上，那段时间不是「前台无交互」，不该被计入预算。
+    private var isForegroundActive = false
+    /// 确认屏盖住卡片流时挂起：用户正在看放大的那一张，这不是「无交互」。
+    private var isIdleSuspended = false
 
     init() {}
 
@@ -94,6 +99,9 @@ final class SessionStore: ObservableObject {
     /// 装会话。**必须在请求转入前台之前调用**（KTD3）：根视图在前台上台那一刻就会求值，
     /// 会话晚一步进表，首帧就必然先闪一下空态。
     func install(_ request: BatchRequest) -> InstallResult {
+        // 新一批进来意味着屏幕重新开始：上一轮的确认屏挂起状态不能带进来，
+        // 否则计时器会被永久挂住，这一批就再也不会超时。
+        isIdleSuspended = false
         if request.sessionIdentifier.isEmpty {
             return installFresh(request)
         }
@@ -102,7 +110,6 @@ final class SessionStore: ObservableObject {
 
     private func installFresh(_ request: BatchRequest) -> InstallResult {
         guard !request.candidates.isEmpty else {
-            lastSettlementReason = .emptyInitialBatch
             let outcome = PickOutcome.cancelled(.emptyInitialBatch)
             PickerLog.logger(.session).notice("\(PickerLog.describe(outcome), privacy: .public)")
             return .immediate(outcome)
@@ -130,7 +137,6 @@ final class SessionStore: ObservableObject {
     private func resume(_ request: BatchRequest) -> InstallResult {
         guard var session = sessions[request.sessionIdentifier] else {
             // 认不出的标识：静默取消，不重新弹窗、不从第 1 项重开（R13、AE11）。
-            lastSettlementReason = .unknownSession
             PickerLog.logger(.session).notice(
                 "\(PickerLog.describe(.cancelled(.unknownSession)), privacy: .public) id=\(PickerLog.shortID(request.sessionIdentifier), privacy: .public)"
             )
@@ -208,7 +214,6 @@ final class SessionStore: ObservableObject {
     /// 取消收口。原因随结果一起带回去（KTD11）。
     @discardableResult
     func settleAsCancelled(token: UUID, reason: PickCancelReason) -> Bool {
-        lastSettlementReason = reason
         return finish(token: token, with: .cancelled(reason), removeSession: true)
     }
 
@@ -265,7 +270,33 @@ final class SessionStore: ObservableObject {
 
     /// App 转入后台即收口（R2a）。挂起的进程里定时器不会推进，等它没有意义。
     func applicationDidEnterBackground() {
+        isForegroundActive = false
         settleCurrent(reason: .systemCancelled)
+    }
+
+    /// 上前台。**这才是「前台无交互」计时的起点**（KTD11）：安装发生在
+    /// `continueInForeground` 之前，用户还停在系统确认弹窗上，那段时间不是无交互。
+    func applicationDidBecomeActive() {
+        isForegroundActive = true
+        restartInactivityTimer()
+    }
+
+    /// 离开前台。只停表，不收口——收口由 `applicationDidEnterBackground` 负责。
+    func applicationWillResignActive() {
+        isForegroundActive = false
+        stopInactivityTimer()
+    }
+
+    /// 确认屏盖住卡片流时挂起计时：用户正在看放大的那一张，这不是「无交互」。
+    func suspendIdleTimer() {
+        isIdleSuspended = true
+        stopInactivityTimer()
+    }
+
+    /// 确认屏退场：恢复计时。
+    func resumeIdleTimer() {
+        isIdleSuspended = false
+        restartInactivityTimer()
     }
 
     /// 收口的统一出口。
@@ -340,7 +371,6 @@ final class SessionStore: ObservableObject {
     private func settleEverySession(reason: PickCancelReason) {
         for key in Array(sessions.keys) {
             guard var session = sessions[key], let pending = session.pending else { continue }
-            lastSettlementReason = reason
             _ = pending.resolve(.cancelled(reason))
             session.pending = nil
             sessions.removeValue(forKey: key)
@@ -367,6 +397,9 @@ final class SessionStore: ObservableObject {
 
     private func restartInactivityTimer() {
         stopInactivityTimer()
+        // 两个前置条件缺一不可：已在台前、用户没停在确认屏上。
+        // 这就是「前台无交互」的字面意思——安装发生在这两件事之前，那时不该走表。
+        guard isForegroundActive, !isIdleSuspended, presented != nil else { return }
         let timeout = idleTimeout
         inactivityTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: timeout)

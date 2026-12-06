@@ -333,6 +333,12 @@ public actor ImagePipeline {
 
     private var inFlight: [ImageCacheKey: Slot] = [:]
     private var generations: [ImageCacheKey: Int] = [:]
+    /// 每个键当前的等待方。最后一个走了才真的掐传输——同一张图有两处要时，
+    /// 一处划走不该把另一处正在看的下载也停掉。
+    private var waiters: [ImageCacheKey: Set<UUID>] = [:]
+    /// 每次清缓存自增。在飞的那一次若跨过了清空点，它的结果不该再插回缓存——
+    /// 否则「会话切换时清空」这个硬边界会被一个迟到的响应重新凿穿。
+    private var epoch: UInt64 = 0
 
     public init(
         fetcher: any ImageFetching,
@@ -355,6 +361,7 @@ public actor ImagePipeline {
 
     public func image(for url: URL, targetPixel: Int) async -> ImageFetchOutcome {
         let key = ImageCacheKey(url: url, targetPixel: max(targetPixel, 1))
+        let startEpoch = epoch
 
         // 纵深防御：候选 URL 来自调用方，进管线之前再判一次，不依赖上游分类没出错。
         let verdict = urlPolicy.validate(url)
@@ -386,7 +393,7 @@ public actor ImagePipeline {
             inFlight[key] = slot
         }
 
-        let outcome = await slot.task.value
+        let outcome = await waitFor(slot: slot, key: key)
 
         // 只清掉自己那一代，别把后来者新建的请求从表里抹掉（两处并发时后收尾的那一方会撞上）。
         if inFlight[key]?.generation == slot.generation {
@@ -394,7 +401,7 @@ public actor ImagePipeline {
             generations[key] = nil
         }
 
-        if let image = outcome.asImage {
+        if let image = outcome.asImage, epoch == startEpoch {
             await cache.insert(image, forKey: key)
         }
 
@@ -403,7 +410,57 @@ public actor ImagePipeline {
         return outcome
     }
 
+    /// 会话切换时的硬边界（KTD10）：缓存上限是软的，「这一轮的图不带进下一轮」是硬的。
+    /// 先自增代际把在飞结果的写回权拿掉，再清表与缓存。
+    public func clearCache() async {
+        epoch &+= 1
+        for slot in inFlight.values { slot.task.cancel() }
+        inFlight.removeAll()
+        generations.removeAll()
+        waiters.removeAll()
+        await cache.removeAll()
+    }
+
+    /// 等这一张的下载结果，同时登记/撤销等待方。
+    ///
+    /// 撤销是这里唯一能真正停掉传输的地方：`slot.task` 是非结构化任务，调用方被取消
+    /// 并不会传下去，所以划走的那些卡会把 16MB 一直下完——而连接数只有 3，
+    /// 新进入视野的那张就排在它们后面，表现为几十秒的骨架屏。
+    private func waitFor(slot: Slot, key: ImageCacheKey) async -> ImageFetchOutcome {
+        let token = UUID()
+        waiters[key, default: []].insert(token)
+
+        let outcome = await withTaskCancellationHandler {
+            await slot.task.value
+        } onCancel: {
+            // onCancel 既不是 async 也碰不到 actor 状态，只能甩回队列里撤销登记。
+            Task { await self.releaseWaiter(token, key: key, generation: slot.generation) }
+        }
+        // 正常路径也撤销一次；与上面那次重复调用是幂等的（同一个 token 从集合里删两次）。
+        releaseWaiter(token, key: key, generation: slot.generation)
+        return outcome
+    }
+
+    /// 最后一个等待方离开时把在飞的传输掐掉。
+    private func releaseWaiter(_ token: UUID, key: ImageCacheKey, generation: Int) {
+        guard var tokens = waiters[key], tokens.remove(token) != nil else { return }
+        if tokens.isEmpty {
+            waiters[key] = nil
+            // 只掐自己那一代：中途有新请求顶替时，取消不该误伤后来者。
+            if inFlight[key]?.generation == generation {
+                inFlight[key]?.task.cancel()
+                inFlight[key] = nil
+                generations[key] = nil
+            }
+        } else {
+            waiters[key] = tokens
+        }
+    }
+
     public var inFlightCount: Int { inFlight.count }
+
+    /// 当前登记的等待方数量。与 `inFlightCount` 一样服务于诊断与测试。
+    var waiterCount: Int { waiters.values.reduce(0) { $0 + $1.count } }
 
     private static func fetchWithRetry(
         url: URL,

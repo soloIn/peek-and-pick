@@ -9,7 +9,16 @@ struct RootView: View {
     @ObservedObject var store: SessionStore
     @StateObject private var images: ImageLoader
 
-    init(store: SessionStore = .shared, images: ImageLoader = ImageLoader()) {
+    /// 自己造的加载器用自动闭包延迟构造：写成默认实参 `images: ImageLoader = ImageLoader()`
+    /// 会在每次 `RootView` 重新初始化时先造一整套（缓存、URLSession、缩略图生成器）再丢掉，
+    /// 而 `StateObject` 只在首次出现时采用它。
+    init(store: SessionStore = .shared) {
+        self.store = store
+        _images = StateObject(wrappedValue: ImageLoader())
+    }
+
+    /// 测试注入用：显式给一个加载器。
+    init(store: SessionStore = .shared, images: ImageLoader) {
         self.store = store
         _images = StateObject(wrappedValue: images)
     }
@@ -21,12 +30,13 @@ struct RootView: View {
                 EmptyStateView()
             case .picker(let presented):
                 PickerView(presented: presented, store: store, images: images)
+                    // 每个会话一套 @State：切换会话时 `currentPage` / `confirmTarget`
+                    // 不该从上一批带过来——带上来的下标在新批次里指向的是另一张卡。
+                    .id(presented.sessionKey)
             }
         }
-        .onChange(of: store.presented?.sessionKey) { _, key in
-            // 会话收口之后卡片流就消失了：缓存与在飞任务一并作废，
-            // 免得下一轮的卡片先闪一下上一轮的状态。
-            if key == nil { images.reset() }
+        .onChange(of: store.presented?.sessionKey) { oldKey, key in
+            if RootMode.shouldResetImages(from: oldKey, to: key) { images.reset() }
         }
     }
 }

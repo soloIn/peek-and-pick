@@ -96,29 +96,68 @@ public struct URLSafetyPolicy: Sendable {
     }
 
     private static func validateIPv6(_ host: String) -> Verdict {
-        // 内嵌 IPv4 的形式（::ffff:127.0.0.1）先拆出来判，否则会被当成普通 v6 放过。
-        if let lastColon = host.lastIndex(of: ":") {
-            let tail = String(host[host.index(after: lastColon)...])
-            if tail.contains("."), let address = parseIPv4(tail) {
-                return validateIPv4(address)
-            }
-        }
-        let groups = host.split(separator: ":", omittingEmptySubsequences: true)
-        if host == "::" || groups.allSatisfy({ $0 == "0" }) || groups.isEmpty {
+        // 点分尾巴必须先折算成最后两组，再统一判地址：`::0.0.0.1` 就是 `::1`。
+        // 早先在这里直接对尾巴调 validateIPv4，等于拿「IPv4 0.0.0.1 不是回环」去回答
+        // 「整条 v6 是不是回环」，同一地址换个写法就绕过了闸门。
+        guard let normalized = foldEmbeddedIPv4(host) else { return .rejected(.missingHost) }
+        // 判的是地址而不是写法：`::1`、`0::1`、`00::1`、`::0:1` 是同一个地址，
+        // 只认字面量就会留下一条能探测本机的旁路。
+        guard let groups = expandIPv6(normalized) else { return .rejected(.missingHost) }
+
+        if groups.allSatisfy({ $0 == 0 }) {
             return .rejected(.unspecifiedHost)
         }
-        // ::1 与 0:0:0:0:0:0:0:1
-        if groups.count == 1, groups[0] == "1", host.contains("::") {
+        if groups.dropLast().allSatisfy({ $0 == 0 }), groups[7] == 1 {
             return .rejected(.loopbackHost)
         }
-        if groups.count == 8, groups[7] == "1", groups.dropLast().allSatisfy({ $0 == "0" }) {
-            return .rejected(.loopbackHost)
+        // ::ffff:7f00:1 这种十六进制写的 IPv4 映射同样是回环，低 32 位当 v4 再判一次。
+        if groups[0...4].allSatisfy({ $0 == 0 }), groups[5] == 0 || groups[5] == 0xFFFF {
+            let mapped = (UInt32(groups[6]) << 16) | UInt32(groups[7])
+            if mapped != 0 { return validateIPv4(mapped) }
         }
-        if let first = groups.first, let value = UInt16(first, radix: 16) {
-            if value & 0xFFC0 == 0xFE80 { return .rejected(.linkLocalHost) }   // fe80::/10
-            if value & 0xFF00 == 0xFF00 { return .rejected(.linkLocalHost) }   // ff00::/8 组播
-        }
+        if groups[0] & 0xFFC0 == 0xFE80 { return .rejected(.linkLocalHost) }   // fe80::/10
+        if groups[0] & 0xFF00 == 0xFF00 { return .rejected(.linkLocalHost) }   // ff00::/8 组播
         return .allowed
+    }
+
+    /// 把内嵌 IPv4 的点分尾巴折算成最后两组十六进制：`::ffff:127.0.0.1` -> `::ffff:7f00:1`。
+    /// 认不出来的尾巴返回 `nil`——判不出地址时不能当 `allowed`。
+    static func foldEmbeddedIPv4(_ host: String) -> String? {
+        guard let lastColon = host.lastIndex(of: ":") else { return host }
+        let tail = String(host[host.index(after: lastColon)...])
+        guard tail.contains(".") else { return host }
+        guard let address = parseIPv4(tail) else { return nil }
+        let high = String(address >> 16, radix: 16)
+        let low = String(address & 0xFFFF, radix: 16)
+        return "\(host[..<lastColon]):\(high):\(low)"
+    }
+
+    /// 把任意合法 v6 文本展开成固定的八组：`::` 压缩、前导零、大小写都在这里归一。
+    /// 认不出来就返回 `nil`——判不出地址时不能当 `allowed`。
+    static func expandIPv6(_ host: String) -> [UInt16]? {
+        let halves = host.components(separatedBy: "::")
+        guard halves.count <= 2 else { return nil }
+        let parts: [String]
+        if halves.count == 1 {
+            parts = halves[0].split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        } else {
+            let left = halves[0].isEmpty
+                ? []
+                : halves[0].split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            let right = halves[1].isEmpty
+                ? []
+                : halves[1].split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            guard left.count + right.count <= 8 else { return nil }
+            parts = left + Array(repeating: "0", count: 8 - left.count - right.count) + right
+        }
+        guard parts.count == 8 else { return nil }
+        var values: [UInt16] = []
+        values.reserveCapacity(8)
+        for part in parts {
+            guard let value = UInt16(part, radix: 16) else { return nil }
+            values.append(value)
+        }
+        return values
     }
 
     /// 按 inet_aton 的规则解析，这样 `0177.0.0.1`、`0x7f.0.0.1`、`2130706433` 都归到同一个地址。
