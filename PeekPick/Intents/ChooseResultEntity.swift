@@ -3,26 +3,52 @@ import Foundation
 import PeekPickCore
 
 /// 一次调用的结果，交回快捷指令。瞬态实体：不进持久化存储，也不需要被重新解析成实体。
+///
+/// 每个字段都必须标 `@Property(title:)`：Shortcuts 只把带 `@Property` 的属性暴露成下游
+/// 动作能引用的变量。不标的话，快捷指令里只拿得到「选择结果」这一个整体，展开不出
+/// 「状态」「会话标识」这些单项——而整条续加载链（`如果 状态 是 需要下一批` → 取会话标识
+/// → 再调一次本动作）正是建在单项上的，拿不到单项这一步就没法接下去。
+///
+/// 属性顺序决定下拉里的显示顺序，与 mac 端保持一致，便于同一份快捷指令两边照抄。
 struct ChooseResultEntity: TransientAppEntity {
 
     static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "选择结果")
 
     /// 三种状态之一。
-    var status: PickStatusValue = .cancelled
-    /// 选中项的原文；取消与需要下一批时为空。
-    var content: String = ""
+    @Property(title: "状态")
+    var status: PickStatusValue
+    /// 续加载时把它带回去。
+    @Property(title: "会话标识")
+    var sessionID: String
     /// 全会话累计序号，1-based。取消时为 0。
-    var sessionOrdinal: Int = 0
+    @Property(title: "全会话累计选中位置（从 1 开始）")
+    var sessionOrdinal: Int
     /// 当前批次内序号，1-based。选区落在此前批次或非选中状态时为 nil。
+    @Property(title: "当前批次选中位置（从 1 开始）")
     var batchOrdinal: Int?
     /// 透传标识；未选中时为空。
-    var passthroughID: String = ""
-    /// 续加载时把它带回去。
-    var sessionID: String = ""
+    @Property(title: "选中项标识")
+    var passthroughID: String
+    /// 选中项的原文；取消与需要下一批时为空。
+    @Property(title: "选中项内容")
+    var content: String
     /// 取消的原因；非取消状态为 nil。
+    @Property(title: "取消原因")
     var cancelReason: CancelReasonValue?
+
     /// `TransientAppEntity` 要求的无参初始化。系统用它把实体从元数据里重建出来。
-    init() {}
+    ///
+    /// 默认值只写在这一处：`@Property` 不支持属性声明上的初始值，所以每个构造器都得
+    /// 经由此处落一份全量赋值，否则漏赋的属性连编译都过不去。
+    init() {
+        status = .cancelled
+        sessionID = ""
+        sessionOrdinal = 0
+        batchOrdinal = nil
+        passthroughID = ""
+        content = ""
+        cancelReason = nil
+    }
 
     init(
         status: PickStatusValue,
@@ -33,6 +59,7 @@ struct ChooseResultEntity: TransientAppEntity {
         sessionID: String,
         cancelReason: CancelReasonValue?
     ) {
+        self.init()
         self.status = status
         self.content = content
         self.sessionOrdinal = sessionOrdinal
@@ -124,16 +151,23 @@ enum CancelReasonValue: String, AppEnum {
 
     static let typeDisplayRepresentation = TypeDisplayRepresentation(name: "取消原因")
 
-    /// 从 `displayText` 派生，不另抄一份。
+    /// 文案与 `displayText` 同源，但这里**必须是字典字面量**：`AppEnum` 要求这张表能被
+    /// 编译器静态穷尽检查。用 `Dictionary(uniqueKeysWithValues:)` 运行时构造会同时报
+    /// 「must be a dictionary」与「requires ... to be exhaustive」，并让
+    /// `ExtractAppIntentsMetadata` 变成 halting 错误——整个 target 构建失败。
     ///
-    /// 抄两份的代价不是风格问题：字典那张不被编译器穷尽检查，新增第九个原因会静默丢掉
-    /// 展示表示；只改一张表则同一个原因在快捷指令参数 UI 与 dialog 里显示不同文案，
-    /// 而这两处在同一次运行里都会给用户看到。
-    static let caseDisplayRepresentations: [CancelReasonValue: DisplayRepresentation] = Dictionary(
-        uniqueKeysWithValues: allCases.map {
-            ($0, DisplayRepresentation(title: "\($0.displayText)"))
-        }
-    )
+    /// 字面量换来的是编译期穷尽（新增第九个原因漏写就编不过），代价是文案抄了两份；
+    /// 两份不许走散，由 `IntentContractTests.cancelReasonTablesAgree` 逐 case 对账兜住。
+    static let caseDisplayRepresentations: [CancelReasonValue: DisplayRepresentation] = [
+        .userCancelled: DisplayRepresentation(title: "用户取消"),
+        .superseded: DisplayRepresentation(title: "被新调用接管"),
+        .systemCancelled: DisplayRepresentation(title: "被系统中断"),
+        .timedOut: DisplayRepresentation(title: "等待超时"),
+        .unknownSession: DisplayRepresentation(title: "未知会话"),
+        .emptyInitialBatch: DisplayRepresentation(title: "无候选项"),
+        .foregroundUnavailable: DisplayRepresentation(title: "无法打开界面"),
+        .noPresenter: DisplayRepresentation(title: "界面不可用"),
+    ]
 
     init(_ reason: PickCancelReason) {
         switch reason {

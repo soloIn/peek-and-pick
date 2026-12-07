@@ -29,8 +29,15 @@ struct PeekPickChooseIntent: AppIntent {
     @Parameter(title: "会话标识", description: "循环续加载时传入上一轮返回的会话标识；首次调用请留空")
     var sessionIdentifier: String?
 
-    @Parameter(title: "还有更多", description: "调用方是否还有下一批；为真时列表末尾显示「还有更多」", default: false)
-    var hasMore: Bool
+    /// 声明成文本而不是 `Bool`：Shortcuts 把 `Bool` 参数渲染成开关，开关不接受变量，
+    /// 而「还有没有下一批」在真实工作流里是上一轮 `状态` 算出来的，必须能绑定变量。
+    /// 文本参数可以放变量，写法由 `BooleanFlag.parse` 认回来（`true` / `1` / 「是」…，
+    /// 留空视为没有下一批）。
+    @Parameter(
+        title: "还有更多",
+        description: "调用方是否还有下一批。可绑定变量；留空或 false 视为没有下一批，为真时列表末尾出现「还有更多」"
+    )
+    var hasMore: String?
 
     @Parameter(title: "窗口标题", description: "选择器顶部中部显示的自定义标题")
     var windowTitle: String?
@@ -57,7 +64,7 @@ struct PeekPickChooseIntent: AppIntent {
         return SessionStore.BatchRequest(
             candidates: models,
             sessionIdentifier: sessionIdentifier ?? "",
-            hasMore: hasMore,
+            hasMore: BooleanFlag.parse(hasMore),
             title: windowTitle
         )
     }
@@ -67,7 +74,7 @@ struct PeekPickChooseIntent: AppIntent {
 
         let outcome = await resolve(request)
         PickerLog.logger(.intent).notice(
-            "\(PickerLog.milestone(PickerLog.describe(outcome), isForeground: systemContext.currentMode == .foreground), privacy: .public) count=\(candidates.count, privacy: .public) hasMore=\(hasMore, privacy: .public)"
+            "\(PickerLog.milestone(PickerLog.describe(outcome), isForeground: systemContext.currentMode == .foreground), privacy: .public) count=\(candidates.count, privacy: .public) hasMore=\(request.hasMore, privacy: .public)"
         )
         return .result(value: ChooseResultEntity(outcome: outcome), dialog: Self.dialog(for: outcome))
     }

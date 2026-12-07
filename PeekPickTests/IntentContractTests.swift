@@ -68,7 +68,7 @@ struct IntentContractTests {
         intent.titles = ["第一张", "第二张"]
         intent.passthroughIDs = ["id-1", "id-2"]
         intent.sessionIdentifier = "会话-9"
-        intent.hasMore = true
+        intent.hasMore = "true"
         intent.windowTitle = "挑一张"
 
         let request = intent.makeRequest()
@@ -91,7 +91,7 @@ struct IntentContractTests {
         intent.titles = nil
         intent.passthroughIDs = nil
         intent.sessionIdentifier = nil
-        intent.hasMore = false
+        intent.hasMore = "false"
         intent.windowTitle = nil
 
         let request = intent.makeRequest()
@@ -105,6 +105,29 @@ struct IntentContractTests {
         #expect(request.title == nil)
     }
 
+    /// 「还有更多」是文本参数而不是开关，正是为了能接住上一轮的 `状态`；这条用例钉的是
+    /// 从快捷指令里可能出现的几种写法到 `BatchRequest.hasMore` 的那段翻译。
+    @Test(
+        "「还有更多」接受绑定变量的各种写法，留空按没有下一批处理（R9、R10a）",
+        arguments: [
+            (String?.none, false),
+            ("true", true),
+            ("false", false),
+            ("1", true),
+            ("0", false),
+            ("是", true),
+            ("否", false),
+            ("  1  ", true),
+        ]
+    )
+    func hasMoreAcceptsBoundTexts(raw: String?, expected: Bool) {
+        let intent = PeekPickChooseIntent()
+        intent.candidates = ["a"]
+        intent.hasMore = raw
+
+        #expect(intent.makeRequest().hasMore == expected)
+    }
+
     private func resolve(
         rawItems: [String],
         session: String = "",
@@ -116,7 +139,7 @@ struct IntentContractTests {
         intent.titles = nil
         intent.passthroughIDs = nil
         intent.sessionIdentifier = session.isEmpty ? nil : session
-        intent.hasMore = false
+        intent.hasMore = "false"
         intent.windowTitle = nil
         // 走被测的那条装配，而不是在这里另造一份请求——两份各写一遍正是要消掉的东西。
         return await intent.resolve(intent.makeRequest(), using: store)
@@ -195,5 +218,21 @@ struct ResultEntityIntrospectionTests {
         let entity = ChooseResultEntity()
         #expect(entity.sessionOrdinal == 0)
         #expect(entity.content.isEmpty)
+    }
+
+    /// 快捷指令里能不能展开出「状态」「会话标识」这些单项，只取决于每个字段有没有标
+    /// `@Property`：漏标一处，那个字段就只剩在「选择结果」整体里，下游动作引用不到。
+    /// 属性包装器的存储名带下划线前缀，所以这里数的是「被包装过的字段」——把它当成
+    /// 「实体对外暴露了几个变量」的探针。
+    @Test("七个字段都被 @Property 暴露成快捷指令变量，漏一个就断链（R12）")
+    func everyFieldIsExposedAsProperty() {
+        let labels = Mirror(reflecting: ChooseResultEntity()).children.compactMap(\.label)
+        #expect(labels.count == 7, "实体的字段数变了：新增字段也要一并标 @Property")
+        for label in labels {
+            #expect(
+                label.hasPrefix("_"),
+                "字段 \(label) 没有标 @Property，快捷指令里取不到它"
+            )
+        }
     }
 }
