@@ -62,13 +62,13 @@ struct PickerView: View {
                     )
                     pager
                 }
-                // 收尾动作挂在整块界面（含顶栏）上，因为它是一张浮窗，不是一张卡：
-                // 顶栏留着而卡片独自变形，看起来像排版散架。
-                .scaleEffect(exitScale)
-                .opacity(exitOpacity)
                 .allowsHitTesting(store.dismissal == nil)
             }
         }
+        // 收尾动作挂在**整块**上，连底色一起淡：只淡内容而留着底色，底下那张空态就露不出来，
+        // 屏幕会先空一拍再让空态自己淡入。底色和空态是同一个系统色，一起淡掉看不出区别。
+        .scaleEffect(exitScale)
+        .opacity(exitOpacity)
         // 触觉是这一屏唯一不用看就能确认的事：定格一下、收口一下。
         // 没有它，用户在滑到第 7 张时点两下，只能靠眼睛去数描边有没有出现。
         // 收口那一下要带条件：`dismissal` 半秒后会被清空，不筛的话收尾态还会再震一次。

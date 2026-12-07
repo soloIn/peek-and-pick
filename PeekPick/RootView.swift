@@ -24,17 +24,21 @@ struct RootView: View {
     }
 
     var body: some View {
-        Group {
-            switch RootMode(presented: store.presented) {
-            case .empty:
+        // 空态是**底片**，不是「没有选择器时才有」的替代品。
+        //
+        // 收尾的半秒里 `presented` 仍然挂着（视图还在淡出），如果空态只在它变 nil 之后才存在，
+        // 那么卡片淡到全黑、空态再从黑里淡进来——录屏逐帧量下来那段空档差不多 0.3 秒。
+        // 铺在底下之后，卡片的淡出就是空态的显现，一次交叉完成，不需要再用 `presented` 去调度。
+        ZStack {
+            if store.presented == nil || store.settledNote != nil {
                 EmptyStateView(
                     settledNote: store.settledNote,
                     onOpenShortcuts: ShortcutsApp.open
                 )
-                // 空态是「卡片飞走之后」露出来的那一层，所以它只能是淡入——
-                // 从一张正在退场的卡直接硬切到一屏字，动画就白做了。
                 .transition(.opacity)
-            case .picker(let presented):
+            }
+
+            if case .picker(let presented) = RootMode(presented: store.presented) {
                 PickerView(presented: presented, store: store, images: images)
                     // 每个会话一套 @State：切换会话时 `currentPage` / `confirmedIndex`
                     // 不该从上一批带过来——带上来的下标在新批次里指向的是另一张卡。
