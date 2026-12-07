@@ -92,6 +92,11 @@ struct CardView: View {
     /// 文件名压在图片下沿，不占布局。只有图片状态才有意义——文本卡的正文本身就是内容，
     /// 再叠一个名称属于重复信息；失败卡自己已经把名称说清楚了。
     ///
+    /// 名字下面**不铺任何底色**：这里原本压着一道黑色渐隐，为的是保证白字在任何照片上都读得清。
+    /// 但卡片本身已经是玻璃材质，再叠一层黑就是在这张卡上又贴了一块不属于它的颜色——
+    /// 图片自己的颜色被压暗了一条，而这层东西对「这是哪一张」没有任何贡献。
+    /// 代价是亮部照片上白字会偏弱，这一点接受，不再用假底色去补。
+    ///
     /// 序号**不**贴在卡上：顶栏右上已经有「3 / 12」，同一件事说两遍会让卡片多一个
     /// 需要解释的元素。卡片靠位置本身表达「这是第几张」——它就在那一屏上。
     private func nameCaption(_ title: String) -> some View {
@@ -102,15 +107,7 @@ struct CardView: View {
             .truncationMode(.tail)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 10)
-            .padding(.top, 16)
             .padding(.bottom, 8)
-            .background(
-                LinearGradient(
-                    colors: [.black.opacity(0), .black.opacity(0.62)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
