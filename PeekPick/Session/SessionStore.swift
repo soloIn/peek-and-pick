@@ -569,9 +569,12 @@ final class SessionStore: ObservableObject {
         // 只有我们一个像素都不占，「系统会不会接管」才测得出来——留着收尾卡，
         // 测到的永远是这张卡，不是系统。
         if systemExitProbeIsOn {
-            settledNote = nil
+            settledNote = "探针：屏幕已腾空，等系统 2 秒…"
             present(nil)
-            SystemExitProbe.arm()
+            // 判定写在屏幕上：侧载的包没法看 Console，结论只能拿在手上读。
+            SystemExitProbe.arm { [weak self] verdict in
+                self?.settledNote = SystemExitProbe.displayText(for: verdict)
+            }
             return
         }
         #endif

@@ -328,12 +328,12 @@ struct SessionStoreTests {
         await waitUntil { store.presented == nil }
     }
 
-    /// 实验分支：终态之后屏幕立刻腾空、不留话、不画退场。
+    /// 实验分支：终态之后屏幕立刻腾空、不画退场、只留一行读数。
     ///
     /// 这一条钉的不是产品行为，是实验本身成立的条件——留着收尾卡或半秒动画，
     /// 测到的就永远是我们的界面，而不是「系统会不会把前台还回去」。
     /// 三条判定也一并走完：一条永远不出现的结论，等于没做实验。
-    /// 两条断言必须挤在同一条表里：探针的结果是进程级的，拆成两条并行跑会互相作废。
+    /// 两段断言必须挤在同一条表里：探针的结果是进程级的，拆成两条并行跑会互相作废。
     @Test("探针模式：终态后立刻腾空，三条判定都接得上")
     func probeReleasesScreenImmediately() async {
         SystemExitProbe.waitTimeout = .milliseconds(40)
@@ -351,11 +351,16 @@ struct SessionStoreTests {
         #expect(store.pick(candidateIndex: 1))
         #expect(store.presented == nil, "探针模式下屏幕立刻腾空")
         #expect(store.dismissal == nil, "不画退场动画")
-        #expect(store.settledNote == nil, "不留收尾话：那句话也是我们在占屏幕")
+        // 收尾话不再出现——它属于产品行为，会把「系统接管了没有」这个问题盖住。
+        // 留下的只有一行实验读数。
+        #expect(store.settledNote?.hasPrefix("探针") == true, "只留一行实验读数")
+        #expect(store.settledNote?.contains("已交回") == false, "不留收尾话")
 
         // 这条表里没人接手（模拟器没有调用方），所以等到的是「没接管」。
         await waitUntil { SystemExitProbe.lastVerdict != nil }
         #expect(SystemExitProbe.lastVerdict == "systemDidNotTakeOver")
+        // 判定要真的落到屏幕上：侧载的包看不了 Console，这是唯一的读法。
+        #expect(store.settledNote == SystemExitProbe.displayText(for: "systemDidNotTakeOver"))
 
         // 另外两条判定分别挂在前后台与新一轮调用上。接不上，真机上系统明明把我们
         // 收走了，日志也会说「没接管」——结论就会反着读。
