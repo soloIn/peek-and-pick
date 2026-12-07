@@ -92,6 +92,14 @@ struct PickerView: View {
         .onChange(of: currentPage) { _, page in
             if let page { focus(on: page) }
         }
+        // 新一批到了就滑到它的第一张。这一跳以前是「视图被拆掉再重建」顺手完成的——
+        // 那时每一轮续加载都要先闪一下空态。现在视图留着，这一步得自己走。
+        .onChange(of: presented.loadedCount) { oldValue, newValue in
+            guard newValue > oldValue else { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
+                currentPage = layout.initialPage
+            }
+        }
         // 容器级的「上一张 / 下一张」：KTD7 放弃 `TabView` 之后必须自补的三件之一。
         // 缺了它，读屏用户在 100 张里只能一张张拉焦点过去。
         .accessibilityElement(children: .contain)
@@ -172,8 +180,11 @@ struct PickerView: View {
     ///
     /// 延迟是必要的：分页落定与「用户真的想往下走」不是一回事，快速划过末尾
     /// 不该换回一次前台往返（那是整个流程里最贵的一步）。
+    ///
+    /// 「已经在等下一批」时不再排：那一态没有挂起句柄，再请求一次只会立刻返回 false，
+    /// 而重复排队的真正后果是——用户滑回尾部会看到计时器一轮轮重来，列表却纹丝不动。
     private func scheduleAutoMore() {
-        guard layout.tailKind == .more else { return }
+        guard layout.tailKind == .more, !presented.isAwaitingNextBatch else { return }
         cancelAutoMore()
         autoMoreTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(450))

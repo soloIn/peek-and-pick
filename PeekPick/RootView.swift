@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 根视图的分派只有两个分支：有挂起中的会话就渲染选择器，否则渲染空态。
+/// 根视图的分派只有两个分支：有该管的会话就渲染选择器，否则渲染空态。
 ///
 /// 这个判断本身就是 R14 的实现——「快捷指令取批次失败、用户随后自己点开 App」
 /// 看到的必须是空态，而不是一张活着的僵尸选择器。
@@ -27,7 +27,10 @@ struct RootView: View {
         Group {
             switch RootMode(presented: store.presented) {
             case .empty:
-                EmptyStateView()
+                EmptyStateView(
+                    isHandingBack: store.isHandingBack,
+                    onOpenShortcuts: CallerHandback.toShortcuts
+                )
             case .picker(let presented):
                 PickerView(presented: presented, store: store, images: images)
                     // 每个会话一套 @State：切换会话时 `currentPage` / `confirmedIndex`

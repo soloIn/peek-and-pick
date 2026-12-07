@@ -18,11 +18,11 @@ private actor SilentFetcher: ImageFetching {
 @Suite("空态与根视图")
 struct RootStateTests {
 
-    private func request(count: Int) -> SessionStore.BatchRequest {
+    private func request(count: Int, hasMore: Bool = false) -> SessionStore.BatchRequest {
         SessionStore.BatchRequest(
             candidates: CandidateBatch.build(rawItems: (0..<count).map { "https://example.com/\($0 + 1).jpg" }),
             sessionIdentifier: "",
-            hasMore: false,
+            hasMore: hasMore,
             title: nil
         )
     }
@@ -60,16 +60,25 @@ struct RootStateTests {
         #expect(RootMode(presented: store.presented) == .empty)
     }
 
-    @Test("返回「需要下一批」之后自己点开 App → 空态，不是僵尸选择器（R14）")
-    func needsMoreLeavesEmptyScreen() {
+    /// 续加载的空档原来会把屏幕收成空态：每一轮都要先白一下、再画回来。
+    /// 现在屏幕留着（尾部那张卡在转圈），所以 R14 的那条判断改由「退到后台就丢会话」承担
+    /// ——见 `SessionStoreTests.backgroundWhileAwaitingDropsSession`。
+    @Test("返回「需要下一批」→ 屏幕留着尾部转圈，而不是空态")
+    func needsMoreKeepsPickerOnScreen() {
         let store = SessionStore()
-        guard case .presenting(let token) = store.install(request(count: 3)) else {
+        guard case .presenting(let token) = store.install(request(count: 3, hasMore: true)) else {
             Issue.record("安装应当呈现")
             return
         }
         _ = store.settleAsNeedsMore(token: token)
-        // 会话本身留着（下一轮还要续），但屏幕上不该有任何存活的选择器。
-        #expect(RootMode(presented: store.presented) == .empty)
+
+        guard case .picker(let presented) = RootMode(presented: store.presented) else {
+            Issue.record("等下一批时应当是选择器，而不是空态")
+            return
+        }
+        #expect(presented.isAwaitingNextBatch)
+        // 候选一张不少：用户还能往回滑，只是暂时选不了。
+        #expect(presented.candidates.count == 3)
     }
 
     /// 这条测的是 `ImageLoader.reset()` 本身，不是「会话收口」这条接线——

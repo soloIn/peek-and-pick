@@ -6,8 +6,9 @@ import PeekPickCore
 /// 会话的唯一所有者：呈现时机、跨轮续接、超时、抢占、收口都从这里过。
 ///
 /// 两条不变式撑起整个设计：
-/// 1. **只有存在挂起句柄的会话才对视图可见**——所以「快捷指令取批次失败、用户随后自己点开 App」
-///    不会看到一张活着的僵尸选择器，R14 自动成立。
+/// 1. **屏幕只在两种时候非空**：存在挂起句柄的会话，或刚交回「需要下一批」、正在等下一轮的会话
+///    （后者没有句柄）。所以「快捷指令取批次失败、用户随后自己点开 App」不会看到一张活着的
+///    僵尸选择器，R14 自动成立。
 /// 2. **挂起句柄是一次性的**：恢复前先置空，双恢复就是不可能而非「很少发生」；
 ///    外层再包一层取消处理，补上「至少恢复一次」的另一半。
 @MainActor
@@ -48,6 +49,11 @@ final class SessionStore: ObservableObject {
         let focusedIndex: Int
         /// 焦点是否落在尾部状态卡上。决定续加载后落在哪里。
         let isOnTailCard: Bool
+        /// 已经返回「需要下一批」，正在等调用方带着同一标识再来一次。
+        ///
+        /// 这一态没有挂起句柄，但界面必须留着：调用方那一侧要跑完取图、解析、再调用，
+        /// 这段时间在真机上是肉眼可见的几秒。收成空态就是「滑到末尾，整屏突然白了」。
+        let isAwaitingNextBatch: Bool
 
         var id: String { sessionKey }
         var loadedCount: Int { candidates.count }
@@ -66,6 +72,8 @@ final class SessionStore: ObservableObject {
         var hasMore: Bool
         var title: String?
         var pending: PendingSelection?
+        /// 已交回「需要下一批」、正等下一轮调用。与 `pending` 互斥地决定屏幕是否留着。
+        var isAwaitingNextBatch = false
     }
 
     private var sessions: [String: Session] = [:]
@@ -83,6 +91,21 @@ final class SessionStore: ObservableObject {
     /// 整屏都要重下——而这正是他现在最常走的一条路。换代际只在 `installFresh` 里发生，
     /// 续加载（`resume`）不动它。
     @Published private(set) var sessionGeneration = 0
+
+    /// 终态收口之后由 App 层挂上：把前台交还快捷指令。
+    ///
+    /// 这里只留一个可注入的出口，不直接碰 UIKit——单测跑在宿主 App 里，
+    /// 真跳一次会真的把快捷指令拉到前台，测试会互相打断。
+    var handBack: (@MainActor () -> Void)?
+
+    /// 收口到交还之间的空档。存在的理由是顺序：`perform()` 得先返回、结果先落到
+    /// 快捷指令手上，然后才该抢前台。反过来的话，用户已经在别处了，结果还没交出去。
+    var handbackGrace: Duration = .milliseconds(320)
+
+    /// 正在等交还。空态据此换成「正在返回快捷指令…」，而不是给一个「选完了吗」的疑问句。
+    @Published private(set) var isHandingBack = false
+
+    private var handbackTask: Task<Void, Never>?
 
     /// 前台无交互多久收口。KTD11：不抄 mac 的 600 秒——它必须短于 `perform()` 的实际预算。
     ///
@@ -119,6 +142,9 @@ final class SessionStore: ObservableObject {
         // 新一批进来意味着屏幕重新开始：上一轮的确认屏挂起状态不能带进来，
         // 否则计时器会被永久挂住，这一批就再也不会超时。
         isIdleSuspended = false
+        // 上一轮刚收口、正要交还前台，而调用方已经又来了（续加载）：交还作废，
+        // 否则用户会被送到快捷指令，下一刻又被拉回来。
+        cancelHandback()
         if request.sessionIdentifier.isEmpty {
             return installFresh(request)
         }
@@ -165,6 +191,8 @@ final class SessionStore: ObservableObject {
         if session.pending != nil {
             resolvePending(&session, with: .cancelled(.superseded))
         }
+        // 下一批到了：不再是「等」，回到有句柄的正常态（界面从转圈切回新卡）。
+        session.isAwaitingNextBatch = false
         session.title = request.title ?? session.title
         if request.candidates.isEmpty {
             // 空批次即视为已无更多，已加载的卡片一律保留（R10a、AE10）。
@@ -247,7 +275,7 @@ final class SessionStore: ObservableObject {
     }
 
     /// 滑到尾部状态卡：返回会话标识，会话本身留着（候选、批次起点、停留位置），
-    /// 只清挂起句柄——下一轮还能从原位续上。
+    /// 只清挂起句柄、把屏幕留在「等下一批」——下一轮还能从原位续上。
     @discardableResult
     func settleAsNeedsMore(token: UUID) -> Bool {
         guard let session = session(for: token) else { return false }
@@ -273,7 +301,19 @@ final class SessionStore: ObservableObject {
     }
 
     /// 顶栏的取消。
+    ///
+    /// 两种时机的语义不同：有句柄时是「这次调用取消」；没有句柄（正在等下一批）时是
+    /// 「这个会话不要了」——调用方稍后带着同一标识回来，会按未知会话被静默拒绝，
+    /// 而不是把用户扔回一张转圈的卡上。
     func cancelByUser() {
+        if let key = awaitingSessionKey() {
+            PickerLog.logger(.session).notice(
+                "cancel while awaiting next batch id=\(PickerLog.shortID(key), privacy: .public)"
+            )
+            dropSession(key)
+            scheduleHandback()
+            return
+        }
         settleCurrent(reason: .userCancelled)
     }
 
@@ -301,6 +341,12 @@ final class SessionStore: ObservableObject {
     func applicationDidEnterBackground() {
         PickerLog.logger(.session).notice("scene background -> settle")
         isForegroundActive = false
+        // 等下一批时退到后台：调用方那一侧多半已经断了，留着会话就是养一个僵尸选择器。
+        // 这一路不排交还——用户已经自己离开，再打开快捷指令就是替用户做主了。
+        if let key = awaitingSessionKey() {
+            dropSession(key)
+            return
+        }
         settleCurrent(reason: .systemCancelled)
     }
 
@@ -381,7 +427,12 @@ final class SessionStore: ObservableObject {
         session.pending = nil
     }
 
-    /// 会话被收掉之后，屏幕必须立刻回到空态：`presented` 是「有挂起会话」的镜像。
+    /// 会话被收掉之后，屏幕必须立刻回到空态：`presented` 是「屏幕该归谁」的镜像。
+    ///
+    /// 两种收口分岔在这里，而且必须分：
+    /// - **终态**（选中 / 取消）→ 这一轮彻底结束，屏幕交出，随后把前台还给快捷指令；
+    /// - **需要下一批** → 会话留着，屏幕也留着：调用方正在取下一批，那几秒里用户
+    ///   应该看着尾部那张「正在加载下一批…」，而不是看着整屏突然变白。
     private func finish(token: UUID, with outcome: PickOutcome, removeSession: Bool) -> Bool {
         guard let pending = pendingIndex[token],
               var session = sessions[pending.sessionKey] else { return false }
@@ -392,25 +443,32 @@ final class SessionStore: ObservableObject {
         session.pending = nil
         if removeSession {
             sessions.removeValue(forKey: session.key)
+            present(nil)
+            scheduleHandback()
         } else {
+            session.isAwaitingNextBatch = true
             sessions[session.key] = session
+            present(session)
         }
-        present(nil)
         return true
     }
 
     private func settleEverySession(reason: PickCancelReason) {
         for key in Array(sessions.keys) {
-            guard var session = sessions[key], let pending = session.pending else { continue }
-            _ = pending.resolve(.cancelled(reason))
-            session.pending = nil
+            guard var session = sessions[key] else { continue }
+            // 还在等下一批的那个会话没有句柄可恢复，但它同样属于「上一轮」，一并清掉：
+            // 留下的后果是「等下一批」的判定命中了陈旧会话，退后台时扔掉的是错的会话。
+            if let pending = session.pending {
+                _ = pending.resolve(.cancelled(reason))
+                session.pending = nil
+            }
             sessions.removeValue(forKey: key)
         }
         present(nil)
     }
 
     private func present(_ session: Session?) {
-        guard let session, session.pending != nil else {
+        guard let session, session.pending != nil || session.isAwaitingNextBatch else {
             presented = nil
             stopInactivityTimer()
             return
@@ -421,16 +479,61 @@ final class SessionStore: ObservableObject {
             hasMore: session.hasMore,
             title: session.title,
             focusedIndex: session.focusedIndex,
-            isOnTailCard: session.isOnTailCard
+            isOnTailCard: session.isOnTailCard,
+            isAwaitingNextBatch: session.isAwaitingNextBatch
         )
         restartInactivityTimer()
     }
 
+    /// 正在等下一批的那个会话（最多一个：它没有句柄，新的调用会把旧的一并收口）。
+    private func awaitingSessionKey() -> String? {
+        sessions.first(where: { $0.value.pending == nil && $0.value.isAwaitingNextBatch })?.key
+    }
+
+    private func dropSession(_ key: String) {
+        sessions.removeValue(forKey: key)
+        present(nil)
+    }
+
+    // MARK: - 交还前台
+
+    /// 终态收口之后把前台还给快捷指令。
+    ///
+    /// 这一步系统不会替我们做：intent 被拉到前台之后，`perform()` 返回时系统交回的是
+    /// **控制权**，屏幕仍留在本 App（快捷指令在后台继续跑）。不主动走，用户就停在
+    /// 空态上，看起来像整个流程卡死——「选中了却没回快捷指令」真正的成因在这里，
+    /// 不在返回结果上。
+    private func scheduleHandback() {
+        handbackTask?.cancel()
+        isHandingBack = true
+        let grace = handbackGrace
+        handbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: grace)
+            guard !Task.isCancelled, let self else { return }
+            self.handbackTask = nil
+            guard let handBack = self.handBack else {
+                self.isHandingBack = false
+                return
+            }
+            // 先喊再落旗：落旗会立刻把空态切回「在快捷指令中调用…」，
+            // 而这一帧正是用户看着屏幕等跳转的那一帧。
+            handBack()
+            self.isHandingBack = false
+        }
+    }
+
+    private func cancelHandback() {
+        guard handbackTask != nil || isHandingBack else { return }
+        handbackTask?.cancel()
+        handbackTask = nil
+        isHandingBack = false
+    }
+
     private func restartInactivityTimer() {
         stopInactivityTimer()
-        // 两个前置条件缺一不可：已在台前、用户没停在确认屏上。
-        // 这就是「前台无交互」的字面意思——安装发生在这两件事之前，那时不该走表。
-        guard isForegroundActive, !isIdleSuspended, presented != nil else { return }
+        // 三个前置条件缺一不可：已在台前、用户没停在确认屏上、这一轮有东西可等。
+        // 最后一条：等下一批时有句柄已经没了，走表只会量一段时间后对着空会话收口。
+        guard isForegroundActive, !isIdleSuspended, let presented, !presented.isAwaitingNextBatch else { return }
         let timeout = idleTimeout
         // 每次翻页都会重装，所以这条会跟着用户的手势刷屏；它存在的意义是与
         // `settle cancelled` 的时间戳相减，看超时到底是这张表还是系统预算。

@@ -229,8 +229,8 @@ struct SessionStoreTests {
         #expect(store.presented == nil)
     }
 
-    @Test("返回「需要下一批」后用户自己点开 App → 空态，不是僵尸选择器（R14）")
-    func needsMoreDropsBackToEmptyState() {
+    @Test("返回「需要下一批」→ 选择器留在屏幕上等，会话仍能续上原位")
+    func needsMoreKeepsSessionOnScreen() {
         let store = SessionStore()
         guard case .presenting(let token) = store.install(request(count: 3, hasMore: true)) else {
             Issue.record("首次安装应当呈现")
@@ -238,9 +238,126 @@ struct SessionStoreTests {
         }
         let key = store.presented!.sessionKey
         _ = store.settleAsNeedsMore(token: token)
-        #expect(store.presented == nil)
-        // 会话本身还在，所以下一轮还能续上原位而不是从第 1 项重开。
+        // 屏幕不交出去：调用方正在取下一批，那几秒里用户该看着尾部那张转圈的卡。
+        #expect(store.presented?.isAwaitingNextBatch == true)
+        #expect(store.presented?.candidates.count == 3)
+        // 会话本身也在，所以下一轮还能续上原位而不是从第 1 项重开。
         #expect(store.install(request(count: 2, session: key)).isPresenting)
+        #expect(store.presented?.candidates.count == 5)
+        #expect(store.presented?.isAwaitingNextBatch == false)
+    }
+
+    @Test("等下一批时点取消 → 会话作废，调用方随后按未知会话被拒")
+    func cancelWhileAwaitingDropsSession() {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 3, hasMore: true)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let key = store.presented!.sessionKey
+        _ = store.settleAsNeedsMore(token: token)
+
+        store.cancelByUser()
+
+        #expect(store.presented == nil)
+        #expect(store.install(request(count: 2, session: key)) == .immediate(.cancelled(.unknownSession)))
+    }
+
+    @Test("等下一批时退到后台 → 会话丢掉，不留僵尸选择器（R14）")
+    func backgroundWhileAwaitingDropsSession() {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 3, hasMore: true)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        _ = store.settleAsNeedsMore(token: token)
+        store.applicationDidEnterBackground()
+        #expect(store.presented == nil)
+    }
+
+    // MARK: 交还前台
+
+    /// 轮询到条件成立为止。整个套件并行跑，主 actor 上挤着几十个测试，
+    /// 固定 sleep 在这里只是碰运气——已经见过 60 毫秒不够的时候。
+    private func waitUntil(_ condition: () -> Bool) async {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            if condition() { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    /// 系统不会自己做这件事：`perform()` 返回时它只交回控制权，屏幕仍留在本 App。
+    /// 所以「选中之后有没有回到快捷指令」全看这一条接线。
+    @Test("选中之后交还前台：只走一次，且在宽限之后")
+    func pickHandsBackToCaller() async {
+        let store = SessionStore()
+        store.handbackGrace = .milliseconds(1)
+        var calls = 0
+        store.handBack = { calls += 1 }
+        guard case .presenting(let token) = store.install(request(count: 3)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        #expect(store.pick(candidateIndex: 1))
+        // 宽限之内：屏幕已经收回，但还标着「正在返回」。
+        #expect(store.presented == nil)
+        #expect(store.isHandingBack)
+
+        await waitUntil { calls == 1 }
+        #expect(calls == 1)
+        #expect(store.isHandingBack == false)
+    }
+
+    @Test("取消也交还前台：取消不是留在 App 里的理由")
+    func cancelHandsBackToCaller() async {
+        let store = SessionStore()
+        store.handbackGrace = .milliseconds(1)
+        var calls = 0
+        store.handBack = { calls += 1 }
+        _ = store.install(request(count: 3))
+
+        store.cancelByUser()
+        await waitUntil { calls == 1 }
+        #expect(calls == 1)
+    }
+
+    @Test("「需要下一批」不交还前台：用户还站在这一批图的末尾")
+    func needsMoreDoesNotHandBack() async {
+        let store = SessionStore()
+        store.handbackGrace = .milliseconds(1)
+        var calls = 0
+        store.handBack = { calls += 1 }
+        guard case .presenting(let token) = store.install(request(count: 3, hasMore: true)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        _ = store.settleAsNeedsMore(token: token)
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(calls == 0)
+        #expect(store.presented?.isAwaitingNextBatch == true)
+    }
+
+    /// 续加载会经过「收口 → 新批」，收口那一刻正好会排上交还。
+    /// 不撤销的话，用户会被送去快捷指令，下一刻又被拉回来——一次续加载闪两次前台。
+    @Test("新调用到来撤销待发的交还")
+    func installCancelsPendingHandback() async {
+        let store = SessionStore()
+        store.handbackGrace = .milliseconds(30)
+        var calls = 0
+        store.handBack = { calls += 1 }
+        guard case .presenting(let token) = store.install(request(count: 3, hasMore: true)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let key = store.presented!.sessionKey
+        _ = store.settleAsNeedsMore(token: token)
+        #expect(store.presented?.isAwaitingNextBatch == true)
+
+        #expect(store.install(request(count: 2, session: key)).isPresenting)
+        try? await Task.sleep(for: .milliseconds(120))
+        #expect(calls == 0)
+        #expect(store.isHandingBack == false)
     }
 
     @Test("同一会话被恢复两次（模拟重复点击）→ 第二次无效，不崩溃")

@@ -165,7 +165,9 @@ struct CardView: View {
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(.horizontal, 24)
-                    .padding(.top, 64)
+                    // 120 而不是 64：顶栏占掉的正是 0–103 那一段，64 会让第一行文字
+                    // 压在取消按钮和顶栏渐隐底下——文本候选的第一行就等于看不见。
+                    .padding(.top, 120)
                     // 按行截断：底边渐隐是唯一能让「还有下文」看得出来、又不引入滚动的处理。
                     .mask(
                         LinearGradient(

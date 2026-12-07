@@ -14,7 +14,8 @@ struct PickerStateTests {
         hasMore: Bool = false,
         focused: Int = 0,
         onTail: Bool = false,
-        title: String? = nil
+        title: String? = nil,
+        awaiting: Bool = false
     ) -> SessionStore.Presented {
         SessionStore.Presented(
             sessionKey: "会话-测试",
@@ -22,7 +23,8 @@ struct PickerStateTests {
             hasMore: hasMore,
             title: title,
             focusedIndex: focused,
-            isOnTailCard: onTail
+            isOnTailCard: onTail,
+            isAwaitingNextBatch: awaiting
         )
     }
 
@@ -145,20 +147,23 @@ struct PickerStateTests {
         #expect(selection.sessionOrdinal == 1)
     }
 
-    @Test("尾部按钮 → 返回需要下一批，且连点两次只返回一次")
+    @Test("尾部请求 → 返回需要下一批，且连点两次只返回一次")
     func tailRequestsMoreOnce() async {
         let (store, token) = storeWithSession(count: 12, hasMore: true)
         let waiting = Task { await store.waitForSelection(token: token) }
+        let key = store.presented!.sessionKey
 
         #expect(store.requestMoreFromTail())
         #expect(store.requestMoreFromTail() == false)
-        #expect(store.presented == nil)
+        // 屏幕不交出去：调用方正在取下一批，用户该看着尾部那张在转圈的卡。
+        #expect(store.presented?.isAwaitingNextBatch == true)
 
         let outcome = await waiting.value
         guard case .needsMore(let sessionID) = outcome else {
             Issue.record("应当返回需要下一批，实际是 \(outcome)")
             return
         }
+        #expect(sessionID == key)
         // 会话留着：用同一标识再来一次，候选会从第 13 项接着排。
         guard case .presenting = store.install(
             SessionStore.BatchRequest(
