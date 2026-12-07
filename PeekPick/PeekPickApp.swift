@@ -10,6 +10,8 @@ struct PeekPickApp: App {
 
     init() {
         #if DEBUG
+        // 开关落盘必须早于任何会话：从快捷指令拉起时进程参数是空的，只能读盘。
+        SystemExitProbe.syncLaunchArguments()
         seedUITestSessionIfRequested()
         #endif
     }

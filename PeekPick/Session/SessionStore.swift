@@ -134,6 +134,19 @@ final class SessionStore: ObservableObject {
 
     private var dismissalTask: Task<Void, Never>?
 
+    #if DEBUG
+    /// 让这一条表走「终态后立刻腾空」的实验分支（见 `SystemExitProbe`）。
+    ///
+    /// 做成实例上的覆盖而不是直读全局开关：测试是并行跑的，一条表打开全局开关，
+    /// 别的表会跟着走进实验分支，于是它们断言的退场与收尾话全都消失。
+    /// `nil` = 跟随持久开关（真机走的就是这条路）。
+    var systemExitProbeOverride: Bool?
+
+    private var systemExitProbeIsOn: Bool {
+        systemExitProbeOverride ?? SystemExitProbe.isEnabled
+    }
+    #endif
+
     /// 前台无交互多久收口。KTD11：不抄 mac 的 600 秒——它必须短于 `perform()` 的实际预算。
     ///
     /// 真机实测把 25 秒打掉了：看一张照片超过 25 秒是常态，而超时表现为「浏览到一半
@@ -161,6 +174,10 @@ final class SessionStore: ObservableObject {
     /// 装会话。**必须在请求转入前台之前调用**（KTD3）：根视图在前台上台那一刻就会求值，
     /// 会话晚一步进表，首帧就必然先闪一下空态。
     func install(_ request: BatchRequest) -> InstallResult {
+        #if DEBUG
+        // 新一轮调用进来 = 调用方还在等我们，上一轮的「有没有被系统接管」不再成立。
+        if systemExitProbeIsOn { SystemExitProbe.noteNewRound() }
+        #endif
         // 每次调用都留一条：真机上「被打断」到底是新调用没来、还是来了又退出，
         // 只能靠 install 与 settle 的配对看出缺口。
         PickerLog.logger(.session).notice(
@@ -367,6 +384,10 @@ final class SessionStore: ObservableObject {
     /// App 转入后台即收口（R2a）。挂起的进程里定时器不会推进，等它没有意义。
     func applicationDidEnterBackground() {
         PickerLog.logger(.session).notice("scene background -> settle")
+        #if DEBUG
+        // 先于收口调：探针要的是「转后台这个事实」，跟收口有没有找到会话无关。
+        if systemExitProbeIsOn { SystemExitProbe.noteBackgrounded() }
+        #endif
         isForegroundActive = false
         // 等下一批时退到后台：调用方那一侧多半已经断了，留着会话就是养一个僵尸选择器。
         // 这一路不排交还——用户已经自己离开，再打开快捷指令就是替用户做主了。
@@ -543,6 +564,17 @@ final class SessionStore: ObservableObject {
     /// 屏幕不立刻交回空态，是因为视图还在才有东西可以动——结果早已交给调用方，
     /// 这半秒只属于界面。
     private func beginDismissal(_ outcome: PickOutcome) {
+        #if DEBUG
+        // 实验分支（`-exitProbeSystem`）：不画动画、不留话，屏幕立刻腾空。
+        // 只有我们一个像素都不占，「系统会不会接管」才测得出来——留着收尾卡，
+        // 测到的永远是这张卡，不是系统。
+        if systemExitProbeIsOn {
+            settledNote = nil
+            present(nil)
+            SystemExitProbe.arm()
+            return
+        }
+        #endif
         dismissalTask?.cancel()
         let kind = Dismissal(outcome: outcome)
         dismissal = kind

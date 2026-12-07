@@ -328,6 +328,46 @@ struct SessionStoreTests {
         await waitUntil { store.presented == nil }
     }
 
+    /// 实验分支：终态之后屏幕立刻腾空、不留话、不画退场。
+    ///
+    /// 这一条钉的不是产品行为，是实验本身成立的条件——留着收尾卡或半秒动画，
+    /// 测到的就永远是我们的界面，而不是「系统会不会把前台还回去」。
+    /// 三条判定也一并走完：一条永远不出现的结论，等于没做实验。
+    /// 两条断言必须挤在同一条表里：探针的结果是进程级的，拆成两条并行跑会互相作废。
+    @Test("探针模式：终态后立刻腾空，三条判定都接得上")
+    func probeReleasesScreenImmediately() async {
+        SystemExitProbe.waitTimeout = .milliseconds(40)
+        defer {
+            SystemExitProbe.waitTimeout = .seconds(2)
+            SystemExitProbe.reset()
+        }
+        let store = SessionStore()
+        store.systemExitProbeOverride = true
+        // 若错走了退场分支，这个时长会把测试拖住，断言也就不可能成立。
+        store.dismissalDuration = .seconds(5)
+        store.applicationDidBecomeActive()
+        _ = store.install(request(count: 3))
+
+        #expect(store.pick(candidateIndex: 1))
+        #expect(store.presented == nil, "探针模式下屏幕立刻腾空")
+        #expect(store.dismissal == nil, "不画退场动画")
+        #expect(store.settledNote == nil, "不留收尾话：那句话也是我们在占屏幕")
+
+        // 这条表里没人接手（模拟器没有调用方），所以等到的是「没接管」。
+        await waitUntil { SystemExitProbe.lastVerdict != nil }
+        #expect(SystemExitProbe.lastVerdict == "systemDidNotTakeOver")
+
+        // 另外两条判定分别挂在前后台与新一轮调用上。接不上，真机上系统明明把我们
+        // 收走了，日志也会说「没接管」——结论就会反着读。
+        SystemExitProbe.arm()
+        store.applicationDidEnterBackground()
+        #expect(SystemExitProbe.lastVerdict == "systemTookOver")
+
+        SystemExitProbe.arm()
+        SystemExitProbe.noteNewRound()
+        #expect(SystemExitProbe.lastVerdict == "systemReused")
+    }
+
     @Test("「需要下一批」不退场：用户还站在这一批图的末尾")
     func needsMoreKeepsScreen() async {
         let store = SessionStore()
