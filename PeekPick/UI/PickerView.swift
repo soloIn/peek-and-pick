@@ -6,7 +6,7 @@ import PeekPickCore
 /// 分页用 `ScrollView` + `.scrollTargetBehavior(.paging)` 而不是 `TabView(.page)`（KTD7）：
 /// 后者的页面在 100 张时不保证懒加载。代价是滚动目标、位置绑定与容器级无障碍动作都得自己补。
 ///
-/// 版式是「一张玻璃卡片铺满可用区，名称与序号贴在卡上」。卡片四周留 10pt 是这一版的关键：
+/// 版式是「一张玻璃卡片铺满可用区，名称贴在图上」。卡片四周留 10pt 是这一版的关键：
 /// 竖图上下本来就会留白，那空白以前和屏幕底色同色等于消失，现在它是卡身的一部分。
 /// 卡身用 Liquid Glass 而不是固定深色——底色跟系统走，浅色模式下不会出现一块突兀的黑板。
 struct PickerView: View {
@@ -294,11 +294,6 @@ struct TailCardView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .glassEffect(.regular, in: .rect(cornerRadius: 24, style: .continuous))
-        .overlay {
-            // 和候选卡同一条边，否则滑到末尾时卡片的轮廓会突然消失。
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
-        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(kind == .more ? "正在加载下一批" : "已无更多")
     }

@@ -1,7 +1,7 @@
 import SwiftUI
 import PeekPickCore
 
-/// 一张卡 = 一整屏，但是**一张真的卡片**：圆角、玻璃卡身、贴卡的序号徽标。
+/// 一张卡 = 一整屏，但是**一张真的卡片**：圆角、玻璃卡身、贴着图的名字。
 ///
 /// 之前这里是一条 `Color.black` 铺满，图片 aspectFit 居中——结果竖图上下各留一百多 pt
 /// 的纯黑，那空白和屏幕底色同一个值，在视觉上等于「什么都没有」。现在同样的空白属于
@@ -41,36 +41,16 @@ struct CardView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipShape(.rect(cornerRadius: Self.cornerRadius, style: .continuous))
         .glassEffect(.regular, in: .rect(cornerRadius: Self.cornerRadius, style: .continuous))
+        // 常态不另画边：玻璃自带的那一圈边缘就是卡片的轮廓，再叠一条只会让它变成
+        // 「一个带描边的框」。浅色下玻璃边界偏弱是材质本身的性质，不该用一条假边去补。
         .overlay {
-            // 常态有一条 0.5pt 的边：玻璃在纯白背景上几乎没有轮廓，浅色模式下整张卡会
-            // 溶进屏幕里，只剩图片浮着。这条线把卡片的边界重新画出来，深色下则几乎看不见。
-            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
-        .overlay {
-            // 选中是唯一需要说明的状态，说明方式只有一圈描边和变色的序号。
+            // 选中是唯一需要说明的状态，说明方式只有一圈描边——没有文案，没有徽标。
             // 用 opacity 而不是 if：条件插入会让描边在动画里跳一下位置。
             RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
                 .strokeBorder(Color.accentColor, lineWidth: 2.5)
                 .opacity(isConfirmed ? 1 : 0)
                 .allowsHitTesting(false)
         }
-        .overlay(alignment: .topLeading) {
-            // 图片就位后徽标交给图片自己（见 `content`）：图片 aspectFit 之后上下可能
-            // 留出一百多 pt，徽标留在卡片角上会孤零零飘在留白里，和 mac 那种「压在图上」
-            // 的位置对不上。没有图片时（加载中、失败、文本卡）才贴卡片角。
-            if !hasImage {
-                indexBadge.padding(10)
-            }
-        }
-    }
-
-    /// 图片已经就位。只有这一种形态把徽标交给图片自己摆。
-    private var hasImage: Bool {
-        guard !candidate.isText else { return false }
-        if case .image = state { return true }
-        return false
     }
 
     /// 点选与它的读屏等价物只在真的有动作时才挂上去。
@@ -107,25 +87,13 @@ struct CardView: View {
         }
     }
 
-    // MARK: 贴卡的两件东西
-
-    /// 序号回到卡片左上角，和 mac 同一个位置、同一个理由：它是这张卡的身份，
-    /// 不是「页面在第几屏」。放在顶栏右上时，用户没法从卡片本身认出这是第几张。
-    private var indexBadge: some View {
-        Text("\(position)")
-            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-            .foregroundStyle(isConfirmed ? Color.white : Color.primary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .glassEffect(
-                isConfirmed ? .regular.tint(Color.accentColor) : .regular,
-                in: .capsule
-            )
-            .accessibilityHidden(true)
-    }
+    // MARK: 贴卡的那件东西
 
     /// 文件名压在图片下沿，不占布局。只有图片状态才有意义——文本卡的正文本身就是内容，
     /// 再叠一个名称属于重复信息；失败卡自己已经把名称说清楚了。
+    ///
+    /// 序号**不**贴在卡上：顶栏右上已经有「3 / 12」，同一件事说两遍会让卡片多一个
+    /// 需要解释的元素。卡片靠位置本身表达「这是第几张」——它就在那一屏上。
     private func nameCaption(_ title: String) -> some View {
         Text(title)
             .font(.system(size: 11, weight: .medium))
@@ -159,11 +127,8 @@ struct CardView: View {
                 Image(decorative: image.cgImage, scale: 1, orientation: .up)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .overlay(alignment: .topLeading) {
-                        indexBadge.padding(8)
-                    }
-                    // overlay 贴在图片自己的边界上，不是卡片边界——所以名称和序号都跟着图走，
-                    // 竖图上下有留白时它们也不会飘到留白里。
+                    // overlay 贴在图片自己的边界上，不是卡片边界——名称跟着图走，
+                    // 竖图上下有留白时它也不会飘到留白里。
                     .overlay(alignment: .bottom) {
                         if let title = candidate.title {
                             nameCaption(title)
@@ -204,9 +169,9 @@ struct CardView: View {
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(.horizontal, 24)
-                    // 56 = 序号徽标那一条的高度。以前顶栏浮在上面占到 103，所以要 120；
-                    // 现在卡是自己的容器，只需要让开徽标。
-                    .padding(.top, 56)
+                    // 上边距和左右同一个值：以前这里是 56，为的是让开左上角的序号徽标；
+                    // 徽标去掉之后，正文可以从卡片内侧的常规留白开始。
+                    .padding(.top, 24)
                     // 按行截断：底边渐隐是唯一能让「还有下文」看得出来、又不引入滚动的处理。
                     .mask(
                         LinearGradient(
