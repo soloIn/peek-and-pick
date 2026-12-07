@@ -41,10 +41,11 @@ struct PickerStateTests {
         #expect(layout.tailKind == .exhausted)
     }
 
-    @Test("声明还有更多 → 指示带加号，尾卡是可点按钮")
+    @Test("声明还有更多 → 指示不变，尾卡是可续加载的那一张")
     func hasMoreLayout() {
         let layout = PickerLayout(presented: presented(count: 12, hasMore: true))
-        #expect(layout.positionText == "1 / 12+")
+        // 「还有更多」不写进位置指示：那是调用方的语义，用户读不懂也不需要读。
+        #expect(layout.positionText == "1 / 12")
         #expect(layout.tailKind == .more)
     }
 

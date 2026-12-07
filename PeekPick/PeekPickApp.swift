@@ -26,6 +26,23 @@ struct PeekPickApp: App {
     /// 不是给用户的功能入口（R14 禁的是「能自己点进去的试玩界面」），也只有 DEBUG 编进去。
     private func seedUITestSessionIfRequested() {
         let arguments = ProcessInfo.processInfo.arguments
+        // 视觉验证用：三种比例各一张，检查玻璃卡身、序号徽标与文件名在竖/横/方图上的位置。
+        if arguments.contains("-uiTestSeedImages") {
+            SessionStore.shared.handBack = nil
+            let urls = [
+                "https://picsum.photos/seed/peek1/900/1200",
+                "https://picsum.photos/seed/peek2/1200/900",
+                "https://picsum.photos/seed/peek3/1000/1000"
+            ]
+            let models = CandidateBatch.build(
+                rawItems: urls,
+                titles: ["竖图 900×1200", "横图 1200×900", "方图 1000×1000"]
+            )
+            _ = SessionStore.shared.install(
+                SessionStore.BatchRequest(candidates: models, sessionIdentifier: "", hasMore: false, title: "预览与选择")
+            )
+            return
+        }
         guard arguments.contains("-uiTestSeed") else { return }
         // 交还前台会把测试的焦点送去快捷指令，之后什么都断不了言；
         // 那一条由 `SessionStoreTests` 用注入的出口验证。

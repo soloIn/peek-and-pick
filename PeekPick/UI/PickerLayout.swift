@@ -38,8 +38,7 @@ struct PickerLayout: Equatable {
         self.title = presented.title
         self.positionText = PositionIndicator.text(
             current: presented.currentOrdinal,
-            loaded: presented.loadedCount,
-            hasMore: presented.hasMore
+            loaded: presented.loadedCount
         )
         self.positionAccessibilityLabel = Self.accessibilityLabel(for: presented)
 

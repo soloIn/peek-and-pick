@@ -6,9 +6,9 @@ import PeekPickCore
 /// 分页用 `ScrollView` + `.scrollTargetBehavior(.paging)` 而不是 `TabView(.page)`（KTD7）：
 /// 后者的页面在 100 张时不保证懒加载。代价是滚动目标、位置绑定与容器级无障碍动作都得自己补。
 ///
-/// 版式是「图片铺满整屏，名称与序号叠在上面」：iPhone 的宽度经不起卡片外距，
-/// 而预览的用处是把图看清楚。可读性由两层渐隐遮罩兜住——顶栏一条、底部名称一条，
-/// 否则浅色照片上白字会消失。
+/// 版式是「一张玻璃卡片铺满可用区，名称与序号贴在卡上」。卡片四周留 10pt 是这一版的关键：
+/// 竖图上下本来就会留白，那空白以前和屏幕底色同色等于消失，现在它是卡身的一部分。
+/// 卡身用 Liquid Glass 而不是固定深色——底色跟系统走，浅色模式下不会出现一块突兀的黑板。
 struct PickerView: View {
 
     let presented: SessionStore.Presented
@@ -39,22 +39,27 @@ struct PickerView: View {
     private var layout: PickerLayout { PickerLayout(presented: presented) }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            Color.black.ignoresSafeArea()
-            pager
-            topScrim
-            PickerTopBar(
-                title: layout.title,
-                positionText: layout.positionText,
-                positionAccessibilityLabel: layout.positionAccessibilityLabel,
-                onCancel: {
-                    // 顶栏取消是明确动作，先记一次交互再收口——收口本身会停表。
-                    store.noteInteraction()
-                    store.cancelByUser()
-                }
-            )
+        ZStack {
+            // 底色交回系统：深色模式纯黑、浅色模式纯白。卡片的层次由玻璃自己给，
+            // 不需要我们压一层深灰、再靠「比黑亮一档」去区分卡片和屏幕。
+            Rectangle()
+                .fill(.background)
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                PickerTopBar(
+                    title: layout.title,
+                    positionText: layout.positionText,
+                    positionAccessibilityLabel: layout.positionAccessibilityLabel,
+                    onCancel: {
+                        // 顶栏取消是明确动作，先记一次交互再收口——收口本身会停表。
+                        store.noteInteraction()
+                        store.cancelByUser()
+                    }
+                )
+                pager
+            }
         }
-        .preferredColorScheme(.dark)
         .onDisappear { cancelAutoMore() }
         .transaction { transaction in
             // 减弱动态效果时，选中描边的出现退化为直接切换。
@@ -71,6 +76,10 @@ struct PickerView: View {
             LazyHStack(spacing: 0) {
                 ForEach(layout.pages, id: \.self) { page in
                     pageView(page)
+                        // 卡片内缩。竖图的图片宽度会少 20pt，但它的高度本来就不受屏高限制，
+                        // 所以看得见的图并没有变小——消失的只是那圈「什么都没有」。
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
                         .containerRelativeFrame(.horizontal)
                         .containerRelativeFrame(.vertical)
                         .id(page)
@@ -81,7 +90,6 @@ struct PickerView: View {
         .scrollTargetBehavior(.paging)
         .scrollPosition(id: $currentPage)
         .scrollIndicators(.hidden)
-        .ignoresSafeArea()
         // 目标像素由这里的真实宽度算出来，核心永远不读屏幕尺寸（U5）。
         .onGeometryChange(for: Int.self) { proxy in
             ImageLoader.targetPixel(pointWidth: proxy.size.width, scale: scale)
@@ -202,24 +210,14 @@ struct PickerView: View {
         guard let next = layout.page(steppingFrom: currentPage, by: delta) else { return }
         currentPage = next
     }
-
-    /// 顶栏的渐隐底。没有它，浅色图片上的「取消」和序号会糊成一片。
-    private var topScrim: some View {
-        LinearGradient(
-            colors: [.black.opacity(0.6), .clear],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-        .frame(height: 150)
-        .frame(maxHeight: .infinity, alignment: .top)
-        .ignoresSafeArea(edges: .top)
-        .allowsHitTesting(false)
-    }
 }
 
 // MARK: - 顶部栏
 
 /// 左取消、中标题、右位置指示（R9）。
+///
+/// 三段都是玻璃：和卡片同一套材质，界面里不再有两种「浮起来」的语法。
+/// 颜色一律 `.primary`——卡片是玻璃、底色跟系统走，写死白字在浅色模式下会消失。
 ///
 /// 超大字号下三段塞不进 375pt，规则定死在这里：始终单行，标题尾部截断，
 /// 位置指示永不截断且优先占位，取消退为仅图标但保留 44×44 触摸区（U9）。
@@ -235,9 +233,9 @@ struct PickerTopBar: View {
             Button(action: onCancel) {
                 Image(systemName: "xmark")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.primary)
                     .frame(width: 34, height: 34)
-                    .background(.black.opacity(0.32), in: Circle())
+                    .glassEffect(.regular.interactive(), in: .circle)
             }
             .buttonStyle(.plain)
             .frame(width: 44, height: 44)
@@ -248,52 +246,58 @@ struct PickerTopBar: View {
             // 调用方没给标题就留空，不代填名称（AE13）。
             Text(title ?? "")
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity)
 
             Text(positionText)
-                .font(.caption.monospacedDigit().weight(.medium))
-                .foregroundStyle(.white)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(.primary)
                 .lineLimit(1)
                 .fixedSize()
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(.black.opacity(0.32), in: Capsule())
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .glassEffect(.regular, in: .capsule)
                 .layoutPriority(1)
                 .accessibilityLabel(positionAccessibilityLabel)
         }
-        .padding(.horizontal, 6)
-        .frame(minHeight: 44)
+        .padding(.horizontal, 14)
+        .frame(height: 44)
     }
 }
 
 // MARK: - 尾部状态卡
 
 /// 列表末尾的状态卡。它不占序号，也不是一个按钮：滑到它就自动续加载（R10a）。
+///
+/// 跟候选卡同样的玻璃卡身，所以滑到它时画面不换「材质」——只是内容从图变成了一句话。
 struct TailCardView: View {
 
     let kind: PickerLayout.TailKind
 
     var body: some View {
-        ZStack {
-            Color.black
+        VStack(spacing: 14) {
             switch kind {
             case .more:
-                VStack(spacing: 14) {
-                    ProgressView()
-                        .controlSize(.large)
-                        .tint(.white)
-                    Text("正在加载下一批…")
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.7))
-                }
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(.secondary)
+                Text("正在加载下一批…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             case .exhausted:
                 Text("已无更多")
                     .font(.headline)
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(.secondary)
             }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .glassEffect(.regular, in: .rect(cornerRadius: 24, style: .continuous))
+        .overlay {
+            // 和候选卡同一条边，否则滑到末尾时卡片的轮廓会突然消失。
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(kind == .more ? "正在加载下一批" : "已无更多")

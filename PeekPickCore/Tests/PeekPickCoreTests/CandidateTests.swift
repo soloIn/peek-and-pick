@@ -174,10 +174,9 @@ struct PositionTests {
         #expect(label.contains("…"))
     }
 
-    @Test("位置指示在还有更多时带加号")
-    func indicatorAppendsPlus() {
-        #expect(PositionIndicator.text(current: 1, loaded: 12, hasMore: true) == "1 / 12+")
-        #expect(PositionIndicator.text(current: 1, loaded: 12, hasMore: false) == "1 / 12")
-        #expect(PositionIndicator.text(current: nil, loaded: 0, hasMore: false) == "")
+    @Test("位置指示只报已经数得出来的部分，不预告还有更多")
+    func indicatorOmitsMoreHint() {
+        #expect(PositionIndicator.text(current: 1, loaded: 12) == "1 / 12")
+        #expect(PositionIndicator.text(current: nil, loaded: 0) == "")
     }
 }

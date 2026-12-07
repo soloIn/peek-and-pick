@@ -1,18 +1,21 @@
 import SwiftUI
 import PeekPickCore
 
-/// 一张卡 = 一整屏。
+/// 一张卡 = 一整屏，但是**一张真的卡片**：圆角、玻璃卡身、贴卡的序号徽标。
 ///
-/// 不套圆角卡片：iPhone 的横向空间被外距吃掉之后，竖构图照片的可视宽度会再缩一档，
-/// 而这里也没有 mac 那种「浮在桌面上」的语境——预览的用处是把图看清楚，不是把窗口看清楚。
+/// 之前这里是一条 `Color.black` 铺满，图片 aspectFit 居中——结果竖图上下各留一百多 pt
+/// 的纯黑，那空白和屏幕底色同一个值，在视觉上等于「什么都没有」。现在同样的空白属于
+/// 卡片的玻璃卡身，是留白而不是缺口。
 ///
-/// 代价是叠加层必须有渐隐遮罩：浅色照片（白墙、床单、天空）上直接放白字，字会消失。
-/// 所以名称不挂在图片外面，而是压在底部那条渐变上。
+/// 为什么不用固定深色卡底：玻璃要跟着系统深浅走，浅色模式下给一张深灰卡会让整屏像贴纸。
+/// 玻璃自己会随环境取样，卡身因此没有「颜色」这个属性。
 ///
-/// 图片一律 aspectFit，不裁切。照抄 mac 的 `.fill` 在这里是错的——mac 的卡片宽度是按
-/// 图片宽高比算的，它的 fill 从不裁图；搬到固定屏宽上，竖长图会被上下切掉，
-/// 而用户选回去的是整张图，预览这一步就白看了。
+/// 图片仍然 aspectFit，不裁切。照抄 mac 的 `.fill` 在这里是错的——mac 的卡片宽度是按
+/// 图片宽高比算的，它的 fill 从不裁图；搬到固定屏宽上，竖长图会被上下切掉，而用户选
+/// 回去的是整张图，预览这一步就白看了。
 struct CardView: View {
+
+    private static let cornerRadius: CGFloat = 24
 
     let candidate: PreviewCandidate
     /// 1-based，全会话序号。
@@ -32,23 +35,42 @@ struct CardView: View {
     }
 
     private var plate: some View {
-        ZStack(alignment: .bottom) {
-            Color.black
+        ZStack {
             content
-            if candidate.title != nil || isConfirmed {
-                bottomOverlay
-            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipShape(.rect(cornerRadius: Self.cornerRadius, style: .continuous))
+        .glassEffect(.regular, in: .rect(cornerRadius: Self.cornerRadius, style: .continuous))
+        .overlay {
+            // 常态有一条 0.5pt 的边：玻璃在纯白背景上几乎没有轮廓，浅色模式下整张卡会
+            // 溶进屏幕里，只剩图片浮着。这条线把卡片的边界重新画出来，深色下则几乎看不见。
+            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                .allowsHitTesting(false)
         }
         .overlay {
-            if isConfirmed {
-                // 主题色描边是「已经选中这一张」的唯一信号。内缩 4pt 是为了让它落在
-                // 屏幕边缘之内，否则看起来像显示器自己的边框。
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .strokeBorder(Color.accentColor, lineWidth: 3)
-                    .padding(4)
-                    .allowsHitTesting(false)
+            // 选中是唯一需要说明的状态，说明方式只有一圈描边和变色的序号。
+            // 用 opacity 而不是 if：条件插入会让描边在动画里跳一下位置。
+            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
+                .strokeBorder(Color.accentColor, lineWidth: 2.5)
+                .opacity(isConfirmed ? 1 : 0)
+                .allowsHitTesting(false)
+        }
+        .overlay(alignment: .topLeading) {
+            // 图片就位后徽标交给图片自己（见 `content`）：图片 aspectFit 之后上下可能
+            // 留出一百多 pt，徽标留在卡片角上会孤零零飘在留白里，和 mac 那种「压在图上」
+            // 的位置对不上。没有图片时（加载中、失败、文本卡）才贴卡片角。
+            if !hasImage {
+                indexBadge.padding(10)
             }
         }
+    }
+
+    /// 图片已经就位。只有这一种形态把徽标交给图片自己摆。
+    private var hasImage: Bool {
+        guard !candidate.isText else { return false }
+        if case .image = state { return true }
+        return false
     }
 
     /// 点选与它的读屏等价物只在真的有动作时才挂上去。
@@ -85,36 +107,44 @@ struct CardView: View {
         }
     }
 
-    // MARK: 叠加层
+    // MARK: 贴卡的两件东西
 
-    private var bottomOverlay: some View {
-        VStack(spacing: 6) {
-            if let title = candidate.title {
-                Text(title)
-                    .font(.footnote)
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            if isConfirmed {
-                Text("再点一次返回快捷指令")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.white)
-            }
-        }
-        .padding(.horizontal, 24)
-        .padding(.top, 48)
-        .padding(.bottom, 30)
-        .frame(maxWidth: .infinity)
-        .background(
-            LinearGradient(
-                colors: [.clear, .black.opacity(0.78)],
-                startPoint: .top,
-                endPoint: .bottom
+    /// 序号回到卡片左上角，和 mac 同一个位置、同一个理由：它是这张卡的身份，
+    /// 不是「页面在第几屏」。放在顶栏右上时，用户没法从卡片本身认出这是第几张。
+    private var indexBadge: some View {
+        Text("\(position)")
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .foregroundStyle(isConfirmed ? Color.white : Color.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .glassEffect(
+                isConfirmed ? .regular.tint(Color.accentColor) : .regular,
+                in: .capsule
             )
-        )
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+            .accessibilityHidden(true)
+    }
+
+    /// 文件名压在图片下沿，不占布局。只有图片状态才有意义——文本卡的正文本身就是内容，
+    /// 再叠一个名称属于重复信息；失败卡自己已经把名称说清楚了。
+    private func nameCaption(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.top, 16)
+            .padding(.bottom, 8)
+            .background(
+                LinearGradient(
+                    colors: [.black.opacity(0), .black.opacity(0.62)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
     // MARK: 内容
@@ -129,7 +159,16 @@ struct CardView: View {
                 Image(decorative: image.cgImage, scale: 1, orientation: .up)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .topLeading) {
+                        indexBadge.padding(8)
+                    }
+                    // overlay 贴在图片自己的边界上，不是卡片边界——所以名称和序号都跟着图走，
+                    // 竖图上下有留白时它们也不会飘到留白里。
+                    .overlay(alignment: .bottom) {
+                        if let title = candidate.title {
+                            nameCaption(title)
+                        }
+                    }
 
             case .idle, .loading:
                 loadingPlate
@@ -147,7 +186,7 @@ struct CardView: View {
     private var loadingPlate: some View {
         ProgressView()
             .controlSize(.large)
-            .tint(.white)
+            .tint(.secondary)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityHidden(true)
     }
@@ -161,13 +200,13 @@ struct CardView: View {
             } else {
                 Text(candidate.rawValue)
                     .font(.body)
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.primary)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(.horizontal, 24)
-                    // 120 而不是 64：顶栏占掉的正是 0–103 那一段，64 会让第一行文字
-                    // 压在取消按钮和顶栏渐隐底下——文本候选的第一行就等于看不见。
-                    .padding(.top, 120)
+                    // 56 = 序号徽标那一条的高度。以前顶栏浮在上面占到 103，所以要 120；
+                    // 现在卡是自己的容器，只需要让开徽标。
+                    .padding(.top, 56)
                     // 按行截断：底边渐隐是唯一能让「还有下文」看得出来、又不引入滚动的处理。
                     .mask(
                         LinearGradient(
@@ -194,7 +233,7 @@ struct CardView: View {
                 .truncationMode(.middle)
                 .padding(.horizontal, 24)
         }
-        .foregroundStyle(.white.opacity(0.75))
+        .foregroundStyle(.secondary)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityHidden(true)
     }
@@ -210,12 +249,11 @@ struct CardView: View {
             if let onRetry {
                 Button("重试", action: onRetry)
                     .buttonStyle(.bordered)
-                    .tint(.white)
                     // 读屏走卡片上的具名动作，不在这里重复一个可聚焦元素。
                     .accessibilityHidden(true)
             }
         }
-        .foregroundStyle(.white.opacity(0.8))
+        .foregroundStyle(.secondary)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

@@ -79,11 +79,16 @@ public enum CandidatePosition {
     }
 }
 
-/// 顶部栏右侧位置指示的文案。「当前序号 / 已加载数」，声明还有更多时追加「+」（R9）。
+/// 顶部栏右侧位置指示的文案：「当前序号 / 已加载数」。
+///
+/// 不追加「+」。加号表达的是「还有更多」这个调用方语义，而用户读到的是「到底十张还是更多」——
+/// 一个没有答案的问题。还有更多这件事由末尾那张正在加载的卡自己说（R10a），
+/// 位置指示只报已经数得出来的部分。
+///
 /// 尾部状态卡不占序号，所以滚到它时数字停住不变——调用方传的是最近一张候选的序号。
 public enum PositionIndicator {
-    public static func text(current: Int?, loaded: Int, hasMore: Bool) -> String {
+    public static func text(current: Int?, loaded: Int) -> String {
         guard let current, loaded > 0 else { return "" }
-        return "\(current) / \(loaded)" + (hasMore ? "+" : "")
+        return "\(current) / \(loaded)"
     }
 }
