@@ -5,19 +5,20 @@ import SwiftUI
 /// 没有演示、没有试玩、没有调试入口（R14）——一个「试用」入口会让 App 在快捷指令之外
 /// 也有一个能活下去的界面，而它本来就不该有。
 ///
-/// 唯一的那个按钮不是入口，是**出口**：终态收口后我们会自己跳回快捷指令，但这一步
-/// 若没能成（系统拒开、用户恰好把 App 切到过后台），没有它，用户就困在一张没有内容的页上。
+/// 两种空白要分开说：
+/// - `settledNote` 有值 = 上一轮刚办完，卡片刚飞走。这时说的是「办完了」，而不是
+///   「怎么用」——用户两秒前才用过，再教一遍像是在否认他刚才那次操作。
+/// - 否则 = 用户自己点开了 App。这时说「怎么用」，并给一个去快捷指令的出口。
 struct EmptyStateView: View {
 
-    /// 终态收口后到真正跳走之间的那零点几秒。这一态不该再显示「在快捷指令中调用」——
-    /// 用户刚刚就是从快捷指令来的，再教一遍只会让人以为前面那次白做了。
-    var isHandingBack: Bool = false
+    /// 上一轮怎么结束的。由会话表给出，退场动画结束后仍留着，直到下一轮开始。
+    var settledNote: String?
     var onOpenShortcuts: (@MainActor () -> Void)?
 
     var body: some View {
         VStack(spacing: 14) {
-            if isHandingBack {
-                handingBack
+            if let settledNote {
+                settled(settledNote)
             } else {
                 idle
             }
@@ -27,16 +28,26 @@ struct EmptyStateView: View {
         .background(Color(.systemBackground))
     }
 
-    private var handingBack: some View {
+    /// 收尾。故意只留一句话和一句提示：这里不需要按钮——出口是上滑手势，
+    /// 而「再给一个按钮」会让这一屏又变成一个要读的界面。
+    private func settled(_ note: String) -> some View {
         Group {
-            ProgressView()
-                .controlSize(.large)
-            Text("正在返回快捷指令…")
+            Image(systemName: "checkmark.circle")
+                .font(.system(size: 44, weight: .light))
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
+
+            Text(note)
                 .font(.callout)
                 .foregroundStyle(.secondary)
+
+            Text("可上滑离开")
+                .font(.footnote)
+                .foregroundStyle(.tertiary)
         }
+        .multilineTextAlignment(.center)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("正在返回快捷指令")
+        .accessibilityLabel("\(note)。可上滑离开本 App")
     }
 
     private var idle: some View {
@@ -58,7 +69,7 @@ struct EmptyStateView: View {
                 Button("打开快捷指令", action: onOpenShortcuts)
                     .buttonStyle(.bordered)
                     .padding(.top, 6)
-                    .accessibilityHint("离开本 App，回到快捷指令继续执行")
+                    .accessibilityHint("离开本 App，去快捷指令里继续")
             }
         }
     }

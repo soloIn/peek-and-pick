@@ -28,9 +28,12 @@ struct RootView: View {
             switch RootMode(presented: store.presented) {
             case .empty:
                 EmptyStateView(
-                    isHandingBack: store.isHandingBack,
-                    onOpenShortcuts: CallerHandback.toShortcuts
+                    settledNote: store.settledNote,
+                    onOpenShortcuts: ShortcutsApp.open
                 )
+                // 空态是「卡片飞走之后」露出来的那一层，所以它只能是淡入——
+                // 从一张正在退场的卡直接硬切到一屏字，动画就白做了。
+                .transition(.opacity)
             case .picker(let presented):
                 PickerView(presented: presented, store: store, images: images)
                     // 每个会话一套 @State：切换会话时 `currentPage` / `confirmedIndex`
@@ -38,6 +41,7 @@ struct RootView: View {
                     .id(presented.sessionKey)
             }
         }
+        .animation(.easeIn(duration: 0.22), value: store.presented == nil)
         .onChange(of: store.sessionGeneration) { _, _ in
             // 只在「真的换了一轮」时丢位图。监听 sessionKey 会把续加载也算成换轮
             // （它会经过 A -> nil -> A），于是用户滑到末尾自动加载回来时整屏重下。

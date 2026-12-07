@@ -53,8 +53,17 @@ final class PeekPickUITests: XCTestCase {
         XCTAssertTrue(card.exists, "定格之后用户还留在选择器里")
 
         card.tap()
-        // 第二次点按才收口：选择器让位给空态。
-        XCTAssertTrue(app.staticTexts["Peek & Pick"].waitForExistence(timeout: 10), "第二次点按应当交回结果")
+        // 第二次点按才收口：卡片退场，屏幕落回空态，并留下「已交回…」这一句交代。
+        // 这一句不是装饰——终态之后我们不再跳转任何 App（那会把从 Spotlight 或控制中心
+        // 进来的用户送进一个他没在用的地方），所以「刚才那一下成没成」只能由它来说。
+        XCTAssertTrue(
+            app.descendants(matching: .any)
+                .matching(NSPredicate(format: "label CONTAINS %@", "已交回"))
+                .firstMatch
+                .waitForExistence(timeout: 10),
+            "第二次点按应当交回结果"
+        )
+        XCTAssertFalse(app.scrollViews["候选项"].exists, "退场之后选择器不该还在")
     }
 
     /// 续加载必须是「滑到末尾自己加载」，不是一个按钮——mac 端就是滑到头就开始取下一批。

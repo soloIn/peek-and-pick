@@ -131,6 +131,8 @@ struct SessionStoreTests {
     func inactivityTimeoutSettles() async {
         let store = SessionStore()
         store.idleTimeout = .milliseconds(20)
+        // 超时也走退场，这里只关心它退完之后的样子，所以把退场压到最短。
+        store.dismissalDuration = .milliseconds(1)
         // 上台前是计时的前提：KTD11 量的是「前台无交互」，不是「已安装」。
         store.applicationDidBecomeActive()
         guard case .presenting(let token) = store.install(request(count: 3)) else {
@@ -139,7 +141,7 @@ struct SessionStoreTests {
         }
         let outcome = await store.waitForSelection(token: token)
         #expect(outcome == .cancelled(.timedOut))
-        #expect(store.presented == nil)
+        await waitUntil { store.presented == nil }
     }
 
     /// 安装发生在 `continueInForeground` 之前，用户还停在系统确认弹窗上。
@@ -149,6 +151,7 @@ struct SessionStoreTests {
     func timerDoesNotRunBeforeForeground() async {
         let store = SessionStore()
         store.idleTimeout = .milliseconds(20)
+        store.dismissalDuration = .milliseconds(1)
         guard case .presenting(let token) = store.install(request(count: 3)) else {
             Issue.record("首次安装应当呈现")
             return
@@ -185,6 +188,7 @@ struct SessionStoreTests {
     func confirmSheetSuspendsTimer() async {
         let store = SessionStore()
         store.idleTimeout = .milliseconds(40)
+        store.dismissalDuration = .milliseconds(1)
         store.applicationDidBecomeActive()
         guard case .presenting(let token) = store.install(request(count: 3)) else {
             Issue.record("首次安装应当呈现")
@@ -287,77 +291,77 @@ struct SessionStoreTests {
         }
     }
 
-    /// 系统不会自己做这件事：`perform()` 返回时它只交回控制权，屏幕仍留在本 App。
-    /// 所以「选中之后有没有回到快捷指令」全看这一条接线。
-    @Test("选中之后交还前台：只走一次，且在宽限之后")
-    func pickHandsBackToCaller() async {
-        let store = SessionStore()
-        store.handbackGrace = .milliseconds(1)
-        var calls = 0
-        store.handBack = { calls += 1 }
-        guard case .presenting(let token) = store.install(request(count: 3)) else {
-            Issue.record("首次安装应当呈现")
-            return
-        }
-        #expect(store.pick(candidateIndex: 1))
-        // 宽限之内：屏幕已经收回，但还标着「正在返回」。
-        #expect(store.presented == nil)
-        #expect(store.isHandingBack)
+    // MARK: 退场
 
-        await waitUntil { calls == 1 }
-        #expect(calls == 1)
-        #expect(store.isHandingBack == false)
+    /// 结果与界面是分开的两件事：句柄在收口那一刻就恢复了、结果已经交给调用方，
+    /// 而屏幕还要再留一会儿把退场走完。少了这一段，用户看到的是「画面突然没了」。
+    @Test("选中之后先退场，退完才回空态")
+    func pickDismissesBeforeEmptying() async {
+        let store = SessionStore()
+        store.dismissalDuration = .milliseconds(20)
+        // 退场只在人看得见的时候发生：不在台前时屏幕直接交回空态。
+        store.applicationDidBecomeActive()
+        _ = store.install(request(count: 3))
+
+        #expect(store.pick(candidateIndex: 1))
+        #expect(store.dismissal == .picked)
+        // 退场期间视图必须还在，否则没有东西可以动。
+        #expect(store.presented != nil)
+
+        await waitUntil { store.presented == nil }
+        #expect(store.dismissal == nil)
+        // 「已交回…」这句属于上一轮，空态上还得留着——那是退场之后唯一的交代。
+        #expect(store.settledNote == "已交回选择结果")
     }
 
-    @Test("取消也交还前台：取消不是留在 App 里的理由")
-    func cancelHandsBackToCaller() async {
+    @Test("取消也退场：取消同样是一次结束")
+    func cancelDismisses() async {
         let store = SessionStore()
-        store.handbackGrace = .milliseconds(1)
-        var calls = 0
-        store.handBack = { calls += 1 }
+        store.dismissalDuration = .milliseconds(20)
+        // 退场只在人看得见的时候发生：不在台前时屏幕直接交回空态。
+        store.applicationDidBecomeActive()
         _ = store.install(request(count: 3))
 
         store.cancelByUser()
-        await waitUntil { calls == 1 }
-        #expect(calls == 1)
+        #expect(store.dismissal == .cancelled)
+        #expect(store.settledNote == "已交回：已取消")
+        await waitUntil { store.presented == nil }
     }
 
-    @Test("「需要下一批」不交还前台：用户还站在这一批图的末尾")
-    func needsMoreDoesNotHandBack() async {
+    @Test("「需要下一批」不退场：用户还站在这一批图的末尾")
+    func needsMoreKeepsScreen() async {
         let store = SessionStore()
-        store.handbackGrace = .milliseconds(1)
-        var calls = 0
-        store.handBack = { calls += 1 }
+        store.dismissalDuration = .milliseconds(1)
         guard case .presenting(let token) = store.install(request(count: 3, hasMore: true)) else {
             Issue.record("首次安装应当呈现")
             return
         }
         _ = store.settleAsNeedsMore(token: token)
         try? await Task.sleep(for: .milliseconds(60))
-        #expect(calls == 0)
+
+        #expect(store.dismissal == nil)
         #expect(store.presented?.isAwaitingNextBatch == true)
+        #expect(store.settledNote == nil)
     }
 
-    /// 续加载会经过「收口 → 新批」，收口那一刻正好会排上交还。
-    /// 不撤销的话，用户会被送去快捷指令，下一刻又被拉回来——一次续加载闪两次前台。
-    @Test("新调用到来撤销待发的交还")
-    func installCancelsPendingHandback() async {
+    /// 退场是一次「旧屏幕离开」的承诺。新调用进来时必须作废：
+    /// 否则新会话会被一张还在飞走的旧卡片挡着，随后还得被清一次。
+    @Test("退场期间新调用到来：退场作废，旧屏幕不再收走新屏幕")
+    func installCancelsDismissal() async {
         let store = SessionStore()
-        store.handbackGrace = .milliseconds(30)
-        var calls = 0
-        store.handBack = { calls += 1 }
-        guard case .presenting(let token) = store.install(request(count: 3, hasMore: true)) else {
-            Issue.record("首次安装应当呈现")
-            return
-        }
-        let key = store.presented!.sessionKey
-        _ = store.settleAsNeedsMore(token: token)
-        #expect(store.presented?.isAwaitingNextBatch == true)
+        store.dismissalDuration = .milliseconds(80)
+        store.applicationDidBecomeActive()
+        _ = store.install(request(count: 3))
+        #expect(store.pick(candidateIndex: 0))
+        #expect(store.dismissal == .picked)
 
-        #expect(store.install(request(count: 2, session: key)).isPresenting)
-        try? await Task.sleep(for: .milliseconds(120))
-        #expect(calls == 0)
-        #expect(store.isHandingBack == false)
+        #expect(store.install(request(count: 2)).isPresenting)
+        #expect(store.dismissal == nil)
+        #expect(store.settledNote == nil)
+
+        // 过了原来那个时间点，新一轮的屏幕也不该被收走。
+        try? await Task.sleep(for: .milliseconds(140))
+        #expect(store.presented != nil)
     }
 
     @Test("同一会话被恢复两次（模拟重复点击）→ 第二次无效，不崩溃")

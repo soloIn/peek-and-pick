@@ -21,6 +21,8 @@ struct PickerView: View {
     @State private var confirmedIndex: Int?
     /// 停在尾部状态卡上时的一次性续加载。落定后稍等一下再走，快速划过去不该触发。
     @State private var autoMoreTask: Task<Void, Never>?
+    /// 退场进行到哪一拍了。分两拍是这一下好不好看的关键，见 `playExit()`。
+    @State private var exitPhase: ExitPhase = .idle
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
 
@@ -46,19 +48,34 @@ struct PickerView: View {
                 .fill(.background)
                 .ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                PickerTopBar(
-                    title: layout.title,
-                    positionText: layout.positionText,
-                    positionAccessibilityLabel: layout.positionAccessibilityLabel,
-                    onCancel: {
-                        // 顶栏取消是明确动作，先记一次交互再收口——收口本身会停表。
-                        store.noteInteraction()
-                        store.cancelByUser()
-                    }
-                )
-                pager
+            GeometryReader { proxy in
+                VStack(spacing: 0) {
+                    PickerTopBar(
+                        title: layout.title,
+                        positionText: layout.positionText,
+                        positionAccessibilityLabel: layout.positionAccessibilityLabel,
+                        onCancel: {
+                            // 顶栏取消是明确动作，先记一次交互再收口——收口本身会停表。
+                            store.noteInteraction()
+                            store.cancelByUser()
+                        }
+                    )
+                    pager
+                }
+                // 退场的三件事都挂在整块界面（含顶栏）上，因为它是一张浮窗，不是一张卡：
+                // 顶栏留在原地而卡片飞走，看起来像排版散架。
+                .scaleEffect(exitScale, anchor: .bottom)
+                .offset(y: exitOffset(in: proxy.size.height))
+                .allowsHitTesting(store.dismissal == nil)
             }
+        }
+        .onAppear {
+            // 冷启动时意图可能比视图先收口（极快的一次点按），那时退场已经开始。
+            if store.dismissal != nil { playExit() }
+        }
+        .onChange(of: store.dismissal) { _, dismissal in
+            guard dismissal != nil else { return }
+            playExit()
         }
         .onDisappear { cancelAutoMore() }
         .transaction { transaction in
@@ -209,6 +226,52 @@ struct PickerView: View {
     private func step(by delta: Int) {
         guard let next = layout.page(steppingFrom: currentPage, by: delta) else { return }
         currentPage = next
+    }
+
+    // MARK: 退场
+
+    /// 退场的两拍：**先微微抬起，再落下去**。
+    ///
+    /// 只做「往下滑走」会像被抽走；抬起那 90ms 让它先变成「被拿起来的东西」，
+    /// 然后才离开——钱包那个浮窗收起时是同一套语法。缩放锚点放在底部，
+    /// 所以它是「向着底边缩回去」，而不是整体变小。
+    ///
+    /// 这里不淡出：卡片是要滑出屏幕的，用透明度掩盖位移会让它看起来像在溶解。
+    /// 只有在减弱动态效果下才退化为一次短淡出——那种设置下位移本身就不该发生。
+    private func playExit() {
+        guard exitPhase == .idle else { return }
+        if reduceMotion {
+            withAnimation(.easeOut(duration: 0.18)) { exitPhase = .away }
+            return
+        }
+        withAnimation(.easeOut(duration: 0.10)) { exitPhase = .lift }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(100))
+            withAnimation(.spring(response: 0.40, dampingFraction: 0.92)) {
+                exitPhase = .away
+            }
+        }
+    }
+
+    private enum ExitPhase {
+        case idle, lift, away
+    }
+
+    private var exitScale: CGFloat {
+        switch exitPhase {
+        case .idle: 1
+        case .lift: 1.012
+        case .away: 0.94
+        }
+    }
+
+    private func exitOffset(in height: CGFloat) -> CGFloat {
+        switch exitPhase {
+        case .idle: 0
+        case .lift: -10
+        // 多给 6%：缩放之后整块比屏幕略矮，按 100% 位移会在底边留一道缝。
+        case .away: height * 1.06
+        }
     }
 }
 

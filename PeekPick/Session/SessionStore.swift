@@ -3,6 +3,31 @@ import Foundation
 import os
 import PeekPickCore
 
+/// 一轮怎么结束的。只区分「交回了结果」与「交了取消」，因为屏幕要说的就这两句。
+///
+/// 它同时是退场动画的触发信号：值出现 = 卡片该走了，值消失 = 屏幕该收回空态。
+enum Dismissal: Equatable {
+    case picked
+    case cancelled
+
+    /// 只有终态才会退场；`needsMore` 走的是另一条路（会话留着、屏幕留着）。
+    init(outcome: PickOutcome) {
+        if case .picked = outcome {
+            self = .picked
+        } else {
+            self = .cancelled
+        }
+    }
+
+    /// 空态上那句话。用「已交回」而不是「已完成」：交回的东西是结果，完成的是调用方那一步。
+    var note: String {
+        switch self {
+        case .picked: "已交回选择结果"
+        case .cancelled: "已交回：已取消"
+        }
+    }
+}
+
 /// 会话的唯一所有者：呈现时机、跨轮续接、超时、抢占、收口都从这里过。
 ///
 /// 两条不变式撑起整个设计：
@@ -92,20 +117,22 @@ final class SessionStore: ObservableObject {
     /// 续加载（`resume`）不动它。
     @Published private(set) var sessionGeneration = 0
 
-    /// 终态收口之后由 App 层挂上：把前台交还快捷指令。
+    /// 终态之后卡片正在退场。
     ///
-    /// 这里只留一个可注入的出口，不直接碰 UIKit——单测跑在宿主 App 里，
-    /// 真跳一次会真的把快捷指令拉到前台，测试会互相打断。
-    var handBack: (@MainActor () -> Void)?
+    /// 这不是动画师的家务事，而是「屏幕该归谁」的第三种状态：结果早就交出去了，
+    /// 但界面还在把这句话说完。所以这段时间 `presented` 仍然有效——视图还在，
+    /// 才有东西可以动。到点之后才交回空态。
+    @Published private(set) var dismissal: Dismissal?
 
-    /// 收口到交还之间的空档。存在的理由是顺序：`perform()` 得先返回、结果先落到
-    /// 快捷指令手上，然后才该抢前台。反过来的话，用户已经在别处了，结果还没交出去。
-    var handbackGrace: Duration = .milliseconds(320)
+    /// 退场时长。要略长于动画本身，否则卡片飞到一半画面就被抽走。
+    /// 可注入是为了让单测不必真的等半秒。
+    var dismissalDuration: Duration = .milliseconds(620)
 
-    /// 正在等交还。空态据此换成「正在返回快捷指令…」，而不是给一个「选完了吗」的疑问句。
-    @Published private(set) var isHandingBack = false
+    /// 上一轮怎么结束的。退场动画结束后屏幕回到空态，这句话是那段空白的唯一交代：
+    /// 「选了 / 取消了」都要说，否则用户会以为刚才那一下没成。
+    @Published private(set) var settledNote: String?
 
-    private var handbackTask: Task<Void, Never>?
+    private var dismissalTask: Task<Void, Never>?
 
     /// 前台无交互多久收口。KTD11：不抄 mac 的 600 秒——它必须短于 `perform()` 的实际预算。
     ///
@@ -142,9 +169,9 @@ final class SessionStore: ObservableObject {
         // 新一批进来意味着屏幕重新开始：上一轮的确认屏挂起状态不能带进来，
         // 否则计时器会被永久挂住，这一批就再也不会超时。
         isIdleSuspended = false
-        // 上一轮刚收口、正要交还前台，而调用方已经又来了（续加载）：交还作废，
-        // 否则用户会被送到快捷指令，下一刻又被拉回来。
-        cancelHandback()
+        // 上一轮刚收口、正在退场，而调用方已经又来了（续加载或下一次调用）：
+        // 退场作废，屏幕立刻归新一轮。否则新会话会被一段还在飞走的旧卡片挡住。
+        cancelDismissal()
         if request.sessionIdentifier.isEmpty {
             return installFresh(request)
         }
@@ -311,7 +338,7 @@ final class SessionStore: ObservableObject {
                 "cancel while awaiting next batch id=\(PickerLog.shortID(key), privacy: .public)"
             )
             dropSession(key)
-            scheduleHandback()
+            beginDismissal(.cancelled(.userCancelled))
             return
         }
         settleCurrent(reason: .userCancelled)
@@ -427,10 +454,11 @@ final class SessionStore: ObservableObject {
         session.pending = nil
     }
 
-    /// 会话被收掉之后，屏幕必须立刻回到空态：`presented` 是「屏幕该归谁」的镜像。
+    /// 会话被收掉之后，屏幕要怎么归位。
     ///
-    /// 两种收口分岔在这里，而且必须分：
-    /// - **终态**（选中 / 取消）→ 这一轮彻底结束，屏幕交出，随后把前台还给快捷指令；
+    /// 三种收口分岔在这里，而且必须分：
+    /// - **终态**（选中 / 取消）→ 这一轮结束了，但屏幕不能立刻抽走：卡片得先退场，
+    ///   否则用户看到的是「画面突然没了」，而不是「这件事办完了」；
     /// - **需要下一批** → 会话留着，屏幕也留着：调用方正在取下一批，那几秒里用户
     ///   应该看着尾部那张「正在加载下一批…」，而不是看着整屏突然变白。
     private func finish(token: UUID, with outcome: PickOutcome, removeSession: Bool) -> Bool {
@@ -443,8 +471,14 @@ final class SessionStore: ObservableObject {
         session.pending = nil
         if removeSession {
             sessions.removeValue(forKey: session.key)
-            present(nil)
-            scheduleHandback()
+            // 屏幕已经不在人眼前（退到后台才收的口）：动画没有观众，只会让下一轮
+            // 多等半秒，所以直接交回空态。
+            if isForegroundActive {
+                beginDismissal(outcome)
+            } else {
+                settledNote = Dismissal(outcome: outcome).note
+                present(nil)
+            }
         } else {
             session.isAwaitingNextBatch = true
             sessions[session.key] = session
@@ -497,43 +531,50 @@ final class SessionStore: ObservableObject {
 
     // MARK: - 交还前台
 
-    /// 终态收口之后把前台还给快捷指令。
+    /// 终态之后卡片退场，退完再把屏幕交回空态。
     ///
-    /// 这一步系统不会替我们做：intent 被拉到前台之后，`perform()` 返回时系统交回的是
-    /// **控制权**，屏幕仍留在本 App（快捷指令在后台继续跑）。不主动走，用户就停在
-    /// 空态上，看起来像整个流程卡死——「选中了却没回快捷指令」真正的成因在这里，
-    /// 不在返回结果上。
-    private func scheduleHandback() {
-        handbackTask?.cancel()
-        isHandingBack = true
-        let grace = handbackGrace
-        handbackTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: grace)
+    /// 这里原本是「打开 `shortcuts://` 把前台还给快捷指令」。那个做法基于一个错误前提：
+    /// 它假定调用方一定是快捷指令 App。实际入口多是 Spotlight 搜索与控制中心按钮，
+    /// 这时「回到快捷指令」不是回到你来处，而是把你推进一个你没在用的 App。
+    /// 而 iOS 没有「让 App 自己退回上一个 App」的公开 API（`continueInForeground` 只有进的，
+    /// 没有出的；能退出去的那条是私有方法），所以唯一诚实的做法是**哪儿都不去**：
+    /// 把离开这一下还给手势，把「这件事办完了」交给退场动画和屏幕上那一句话。
+    ///
+    /// 屏幕不立刻交回空态，是因为视图还在才有东西可以动——结果早已交给调用方，
+    /// 这半秒只属于界面。
+    private func beginDismissal(_ outcome: PickOutcome) {
+        dismissalTask?.cancel()
+        let kind = Dismissal(outcome: outcome)
+        dismissal = kind
+        settledNote = kind.note
+        let duration = dismissalDuration
+        dismissalTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: duration)
             guard !Task.isCancelled, let self else { return }
-            self.handbackTask = nil
-            guard let handBack = self.handBack else {
-                self.isHandingBack = false
-                return
-            }
-            // 先喊再落旗：落旗会立刻把空态切回「在快捷指令中调用…」，
-            // 而这一帧正是用户看着屏幕等跳转的那一帧。
-            handBack()
-            self.isHandingBack = false
+            self.dismissalTask = nil
+            self.dismissal = nil
+            self.present(nil)
         }
     }
 
-    private func cancelHandback() {
-        guard handbackTask != nil || isHandingBack else { return }
-        handbackTask?.cancel()
-        handbackTask = nil
-        isHandingBack = false
+    /// 新一轮调用到来：退场作废，屏幕立刻归它。
+    private func cancelDismissal() {
+        guard dismissalTask != nil || dismissal != nil else { return }
+        dismissalTask?.cancel()
+        dismissalTask = nil
+        dismissal = nil
+        // 「已交回…」这句属于上一轮，不该挂到新一轮的空态上（那是它自己还没开始前的空白）。
+        settledNote = nil
     }
 
     private func restartInactivityTimer() {
         stopInactivityTimer()
-        // 三个前置条件缺一不可：已在台前、用户没停在确认屏上、这一轮有东西可等。
-        // 最后一条：等下一批时有句柄已经没了，走表只会量一段时间后对着空会话收口。
-        guard isForegroundActive, !isIdleSuspended, let presented, !presented.isAwaitingNextBatch else { return }
+        // 四个前置条件缺一不可：已在台前、用户没停在确认屏上、这一轮有东西可等、
+        // 不是正在退场。
+        // 最后一条：退场期间 `presented` 仍然有效（视图还在飞），那时走表只会对着
+        // 一个已经收口的会话再收一次口。
+        guard isForegroundActive, !isIdleSuspended, dismissal == nil,
+              let presented, !presented.isAwaitingNextBatch else { return }
         let timeout = idleTimeout
         // 每次翻页都会重装，所以这条会跟着用户的手势刷屏；它存在的意义是与
         // `settle cancelled` 的时间戳相减，看超时到底是这张表还是系统预算。

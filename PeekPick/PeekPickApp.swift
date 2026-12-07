@@ -9,10 +9,6 @@ struct PeekPickApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
-        // 会话表不碰 UIKit：它只在终态收口后喊一声，具体怎么交还由 App 层决定。
-        // 单测拿的是新实例、不装这个出口，所以不会在测试里真的跳去快捷指令。
-        SessionStore.shared.handBack = CallerHandback.toShortcuts
-
         #if DEBUG
         seedUITestSessionIfRequested()
         #endif
@@ -28,7 +24,6 @@ struct PeekPickApp: App {
         let arguments = ProcessInfo.processInfo.arguments
         // 视觉验证用：三种比例各一张，检查玻璃卡身、序号徽标与文件名在竖/横/方图上的位置。
         if arguments.contains("-uiTestSeedImages") {
-            SessionStore.shared.handBack = nil
             let urls = [
                 "https://picsum.photos/seed/peek1/900/1200",
                 "https://picsum.photos/seed/peek2/1200/900",
@@ -44,9 +39,6 @@ struct PeekPickApp: App {
             return
         }
         guard arguments.contains("-uiTestSeed") else { return }
-        // 交还前台会把测试的焦点送去快捷指令，之后什么都断不了言；
-        // 那一条由 `SessionStoreTests` 用注入的出口验证。
-        SessionStore.shared.handBack = nil
         let models = CandidateBatch.build(
             rawItems: ["第一张", "第二张", "第三张"],
             titles: ["第一张", "第二张", "第三张"]
