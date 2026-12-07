@@ -76,9 +76,21 @@ final class SessionStore: ObservableObject {
     /// 视图正在渲染的快照。没有挂起会话时是 `nil`（= 空态）。
     @Published private(set) var presented: Presented?
 
+    /// 每次「真正开了一轮新会话」就自增。
+    ///
+    /// 视图靠它决定要不要把上一轮的位图丢掉。不能用 `presented?.sessionKey` 的变化来判断：
+    /// 续加载会经过 `A -> nil -> A`，按「变了就丢」的写法，用户滑到末尾自动加载回来时
+    /// 整屏都要重下——而这正是他现在最常走的一条路。换代际只在 `installFresh` 里发生，
+    /// 续加载（`resume`）不动它。
+    @Published private(set) var sessionGeneration = 0
+
     /// 前台无交互多久收口。KTD11：不抄 mac 的 600 秒——它必须短于 `perform()` 的实际预算。
-    /// 25 秒是过渡值，U1 得出预算结论后收敛。
-    var idleTimeout: Duration = .seconds(25)
+    ///
+    /// 真机实测把 25 秒打掉了：看一张照片超过 25 秒是常态，而超时表现为「浏览到一半
+    /// 界面突然消失、快捷指令那一侧拿到取消」。先放宽到 120 秒，等 U1 量出 iOS 到底
+    /// 给 `continueInForeground` 多长时间再定值——如果打断仍稳定出现在 30 秒附近，
+    /// 那说明掐断来自系统预算而不是这张表，值再大也没用。
+    var idleTimeout: Duration = .seconds(120)
 
     /// 计时器只在「已在台前、且用户没在确认屏上」时才走。
     ///
@@ -99,6 +111,11 @@ final class SessionStore: ObservableObject {
     /// 装会话。**必须在请求转入前台之前调用**（KTD3）：根视图在前台上台那一刻就会求值，
     /// 会话晚一步进表，首帧就必然先闪一下空态。
     func install(_ request: BatchRequest) -> InstallResult {
+        // 每次调用都留一条：真机上「被打断」到底是新调用没来、还是来了又退出，
+        // 只能靠 install 与 settle 的配对看出缺口。
+        PickerLog.logger(.session).notice(
+            "install count=\(request.candidates.count, privacy: .public) hasMore=\(request.hasMore, privacy: .public) session=\(PickerLog.shortID(request.sessionIdentifier), privacy: .public)"
+        )
         // 新一批进来意味着屏幕重新开始：上一轮的确认屏挂起状态不能带进来，
         // 否则计时器会被永久挂住，这一批就再也不会超时。
         isIdleSuspended = false
@@ -117,6 +134,8 @@ final class SessionStore: ObservableObject {
         // 顺序不能反：先把旧会话收口成「被抢占」，再装新的。反了旧调用的句柄会泄漏，
         // 快捷指令就永久转圈。
         settleEverySession(reason: .superseded)
+        // 换轮信号放在建会话之前：视图收到它就该把上一轮的位图清掉，而首帧此刻还读不到新会话。
+        sessionGeneration += 1
         let key = UUID().uuidString
         var session = Session(
             key: key,
@@ -176,6 +195,9 @@ final class SessionStore: ObservableObject {
         guard let pending = pendingIndex[token] else {
             return .cancelled(.noPresenter)
         }
+        PickerLog.logger(.session).info(
+            "wait start id=\(PickerLog.shortID(pending.sessionKey), privacy: .public)"
+        )
         // 收口可能早于挂接：转后台、重复调用、前台请求失败都会抢在 wait 之前。
         // 已收口的结果必须留给后来挂接的那一方，不能退化成「无呈现方」。
         if let settled = pending.settledOutcome {
@@ -189,7 +211,14 @@ final class SessionStore: ObservableObject {
         } onCancel: {
             // intent 任务被取消（用户停掉快捷指令、系统掐断）：走同一条收口函数，
             // 否则句柄留在表里，点下去已经没人接收。
+            //
+            // 这条日志要和 `scene background` 分开看：两者都会收口成 systemCancelled，
+            // 但一个是我们自己的 scenePhase 策略，另一个是系统收走了这条 Intent 的
+            // 执行权——只有后者才意味着「一个调用活不了那么久」。
             Task { @MainActor [weak self] in
+                PickerLog.logger(.session).notice(
+                    "wait cancelled by task cancellation id=\(PickerLog.shortID(pending.sessionKey), privacy: .public)"
+                )
                 _ = self?.settleAsCancelled(token: token, reason: .systemCancelled)
             }
         }
@@ -217,8 +246,8 @@ final class SessionStore: ObservableObject {
         return finish(token: token, with: .cancelled(reason), removeSession: true)
     }
 
-    /// 用户按下尾部「还有更多」：返回会话标识，会话本身留着（候选、批次起点、停留位置），
-    /// 只清挂起句柄——于是屏幕自动落回空态，下一轮还能从原位续上。
+    /// 滑到尾部状态卡：返回会话标识，会话本身留着（候选、批次起点、停留位置），
+    /// 只清挂起句柄——下一轮还能从原位续上。
     @discardableResult
     func settleAsNeedsMore(token: UUID) -> Bool {
         guard let session = session(for: token) else { return false }
@@ -236,7 +265,7 @@ final class SessionStore: ObservableObject {
         return settleAsPicked(token: token, index: candidateIndex)
     }
 
-    /// 尾部「还有更多」。与 `pick` 同一层保护：第二次点击无效。
+    /// 尾部续加载。与 `pick` 同一层保护：第二次触发无效。
     @discardableResult
     func requestMoreFromTail() -> Bool {
         guard let token = currentToken() else { return false }
@@ -270,6 +299,7 @@ final class SessionStore: ObservableObject {
 
     /// App 转入后台即收口（R2a）。挂起的进程里定时器不会推进，等它没有意义。
     func applicationDidEnterBackground() {
+        PickerLog.logger(.session).notice("scene background -> settle")
         isForegroundActive = false
         settleCurrent(reason: .systemCancelled)
     }
@@ -277,6 +307,7 @@ final class SessionStore: ObservableObject {
     /// 上前台。**这才是「前台无交互」计时的起点**（KTD11）：安装发生在
     /// `continueInForeground` 之前，用户还停在系统确认弹窗上，那段时间不是无交互。
     func applicationDidBecomeActive() {
+        PickerLog.logger(.session).notice("scene active")
         isForegroundActive = true
         restartInactivityTimer()
     }
@@ -401,6 +432,11 @@ final class SessionStore: ObservableObject {
         // 这就是「前台无交互」的字面意思——安装发生在这两件事之前，那时不该走表。
         guard isForegroundActive, !isIdleSuspended, presented != nil else { return }
         let timeout = idleTimeout
+        // 每次翻页都会重装，所以这条会跟着用户的手势刷屏；它存在的意义是与
+        // `settle cancelled` 的时间戳相减，看超时到底是这张表还是系统预算。
+        PickerLog.logger(.session).info(
+            "idle timer armed timeout=\(timeout.components.seconds, privacy: .public)s"
+        )
         inactivityTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: timeout)
             guard !Task.isCancelled else { return }

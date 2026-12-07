@@ -94,13 +94,38 @@ struct RootStateTests {
 
     // MARK: 会话切换时要不要丢位图
 
-    /// 判据写成 `newKey == nil` 也能过编译、界面上一眼看不出差别，
-    /// 只有用户会发现新批次第 N 张显示的是上一批的图。这四条钉住它。
-    @Test("换了一轮会话 → 丢位图；同一会话续加载 → 继续用（AE7）")
-    func resetPredicateFollowsSessionChange() {
-        #expect(RootMode.shouldResetImages(from: "A", to: "B"), "抢占后必须丢，哪怕长度够")
-        #expect(RootMode.shouldResetImages(from: "A", to: nil), "收口后回到空态，位图没有留的理由")
-        #expect(RootMode.shouldResetImages(from: nil, to: "A"), "首次上台从头开始")
-        #expect(!RootMode.shouldResetImages(from: "A", to: "A"), "续加载是同一轮，缓存要复用")
+    /// 视图靠 `sessionGeneration` 决定丢不丢位图，所以这两条钉的是同一个问题的两面：
+    /// 写宽了（续加载也算换轮）用户每滑到末尾一次就重下一屏；写窄了（换轮不自增）
+    /// 新批次第 N 张会显示上一批的图——两种都只在真机上才看得出来。
+    @Test("每次全新调用都换一轮：位图与字节缓存必须作废（R13）")
+    func freshInstallAdvancesGeneration() {
+        let store = SessionStore()
+        #expect(store.sessionGeneration == 0)
+        _ = store.install(request(count: 3))
+        #expect(store.sessionGeneration == 1, "首次上台就是一轮新的")
+        _ = store.install(request(count: 3))
+        #expect(store.sessionGeneration == 2, "再来一次全新调用必须换轮，否则会显示上一批的图")
+    }
+
+    @Test("同一会话续加载不换轮：位图与缓存继续复用（AE7、R13）")
+    func resumeKeepsGeneration() {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 3)) else {
+            Issue.record("安装应当呈现")
+            return
+        }
+        guard let key = store.presented?.sessionKey else {
+            Issue.record("呈现中应当有会话标识")
+            return
+        }
+        _ = store.settleAsNeedsMore(token: token)
+
+        var resumed = request(count: 2)
+        resumed.sessionIdentifier = key
+        guard case .presenting = store.install(resumed) else {
+            Issue.record("续加载应当继续呈现")
+            return
+        }
+        #expect(store.sessionGeneration == 1, "续加载是同一轮，换轮会让回来时整屏重下")
     }
 }

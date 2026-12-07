@@ -15,7 +15,7 @@ struct PickerLayout: Equatable {
     }
 
     enum TailKind: Equatable {
-        /// 调用方声明还有更多：可点的按钮。
+        /// 调用方声明还有更多：滑到这张卡就自动续加载，不需要按任何东西。
         case more
         /// 否则是静态提示。
         case exhausted

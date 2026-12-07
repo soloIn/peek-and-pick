@@ -30,13 +30,15 @@ struct RootView: View {
                 EmptyStateView()
             case .picker(let presented):
                 PickerView(presented: presented, store: store, images: images)
-                    // 每个会话一套 @State：切换会话时 `currentPage` / `confirmTarget`
+                    // 每个会话一套 @State：切换会话时 `currentPage` / `confirmedIndex`
                     // 不该从上一批带过来——带上来的下标在新批次里指向的是另一张卡。
                     .id(presented.sessionKey)
             }
         }
-        .onChange(of: store.presented?.sessionKey) { oldKey, key in
-            if RootMode.shouldResetImages(from: oldKey, to: key) { images.reset() }
+        .onChange(of: store.sessionGeneration) { _, _ in
+            // 只在「真的换了一轮」时丢位图。监听 sessionKey 会把续加载也算成换轮
+            // （它会经过 A -> nil -> A），于是用户滑到末尾自动加载回来时整屏重下。
+            images.reset()
         }
     }
 }

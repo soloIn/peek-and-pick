@@ -5,6 +5,10 @@ import PeekPickCore
 ///
 /// 分页用 `ScrollView` + `.scrollTargetBehavior(.paging)` 而不是 `TabView(.page)`（KTD7）：
 /// 后者的页面在 100 张时不保证懒加载。代价是滚动目标、位置绑定与容器级无障碍动作都得自己补。
+///
+/// 版式是「图片铺满整屏，名称与序号叠在上面」：iPhone 的宽度经不起卡片外距，
+/// 而预览的用处是把图看清楚。可读性由两层渐隐遮罩兜住——顶栏一条、底部名称一条，
+/// 否则浅色照片上白字会消失。
 struct PickerView: View {
 
     let presented: SessionStore.Presented
@@ -12,8 +16,11 @@ struct PickerView: View {
     @ObservedObject var images: ImageLoader
 
     @State private var currentPage: PickerLayout.Page?
-    /// 非 nil 表示正在确认屏上。
-    @State private var confirmTarget: ConfirmTarget?
+    /// 第一次点按把它定住，同一张再点一次才生效（R11）。
+    /// 之前是一张独立的全屏确认页加两个按钮——那等于把「确认」做成了一次跳转。
+    @State private var confirmedIndex: Int?
+    /// 停在尾部状态卡上时的一次性续加载。落定后稍等一下再走，快速划过去不该触发。
+    @State private var autoMoreTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
 
@@ -32,62 +39,25 @@ struct PickerView: View {
     private var layout: PickerLayout { PickerLayout(presented: presented) }
 
     var body: some View {
-        VStack(spacing: 0) {
+        ZStack(alignment: .top) {
+            Color.black.ignoresSafeArea()
+            pager
+            topScrim
             PickerTopBar(
                 title: layout.title,
                 positionText: layout.positionText,
                 positionAccessibilityLabel: layout.positionAccessibilityLabel,
                 onCancel: {
-                    // 用户的每个动作都算交互：这就是 R2a 说的「无交互超时」里的那个「交互」。
+                    // 顶栏取消是明确动作，先记一次交互再收口——收口本身会停表。
                     store.noteInteraction()
                     store.cancelByUser()
                 }
             )
-            pager
         }
-        .background(Color(.systemBackground))
-        .fullScreenCover(item: $confirmTarget) { target in
-            // 会话被新调用抢占时，这个下标来自旧会话的快照，而 `presented` 已经换了。
-            // 越界说明新批次更短，收掉即可；长度够也不代表还是同一张卡——
-            // `RootView` 的 `.id(sessionKey)` 已经让整个选择器随会话重建，这里只是最后一道。
-            if presented.candidates.indices.contains(target.index) {
-                ConfirmView(
-                    title: layout.title,
-                    positionText: layout.positionText,
-                    positionAccessibilityLabel: layout.positionAccessibilityLabel,
-                    candidate: presented.candidates[target.index],
-                    position: target.index + 1,
-                    total: presented.loadedCount,
-                    state: images.state(for: target.index),
-                    onReturnToShortcut: {
-                        store.noteInteraction()
-                        store.pick(candidateIndex: target.index)
-                    },
-                    onReselect: {
-                        store.noteInteraction()
-                        confirmTarget = nil
-                    },
-                    onCancel: {
-                        store.noteInteraction()
-                        store.cancelByUser()
-                    }
-                )
-            } else {
-                // 越界只可能是旧快照留下的，直接收掉，不画一个指不到任何卡片的确认屏。
-                Color.clear.onAppear { confirmTarget = nil }
-            }
-        }
-        // 确认屏盖住卡片流时挂表：用户正在看放大的那一张，屏幕上没有任何可滚动的东西，
-        // 这不是「无交互」。少了这一下，读一张大图超过 25 秒就会被判超时、界面直接消失。
-        .onChange(of: confirmTarget?.id) { _, id in
-            if id == nil {
-                store.resumeIdleTimer()
-            } else {
-                store.suspendIdleTimer()
-            }
-        }
+        .preferredColorScheme(.dark)
+        .onDisappear { cancelAutoMore() }
         .transaction { transaction in
-            // 减弱动态效果时，定格动画退化为直接切换。
+            // 减弱动态效果时，选中描边的出现退化为直接切换。
             if reduceMotion { transaction.disablesAnimations = true }
         }
     }
@@ -111,6 +81,7 @@ struct PickerView: View {
         .scrollTargetBehavior(.paging)
         .scrollPosition(id: $currentPage)
         .scrollIndicators(.hidden)
+        .ignoresSafeArea()
         // 目标像素由这里的真实宽度算出来，核心永远不读屏幕尺寸（U5）。
         .onGeometryChange(for: Int.self) { proxy in
             ImageLoader.targetPixel(pointWidth: proxy.size.width, scale: scale)
@@ -139,7 +110,8 @@ struct PickerView: View {
                     position: index + 1,
                     total: presented.loadedCount,
                     state: images.state(for: index),
-                    onSelect: { confirmTarget = ConfirmTarget(index: index) },
+                    isConfirmed: confirmedIndex == index,
+                    onSelect: { handleTap(index: index) },
                     onRetry: { images.retry(index: index, candidate: presented.candidates[index]) }
                 )
                 .onAppear {
@@ -153,9 +125,23 @@ struct PickerView: View {
                 }
             }
         case .tail:
-            TailCardView(kind: layout.tailKind) {
-                store.requestMoreFromTail()
-            }
+            TailCardView(kind: layout.tailKind)
+        }
+    }
+
+    // MARK: 点选
+
+    /// 第一次点按只定格，同一张再点一次才把结果交回去。
+    ///
+    /// 连点两次天然只算一次：第一次 `pick` 就把挂起句柄恢复掉，第二次找不到可恢复的句柄。
+    private func handleTap(index: Int) {
+        if confirmedIndex == index {
+            store.pick(candidateIndex: index)
+            return
+        }
+        store.noteInteraction()
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+            confirmedIndex = index
         }
     }
 
@@ -165,6 +151,9 @@ struct PickerView: View {
         switch page {
         case .candidate(let index):
             guard presented.candidates.indices.contains(index) else { return }
+            // 滑到别的卡就等于放弃刚才那次的确认。
+            if confirmedIndex != index { confirmedIndex = nil }
+            cancelAutoMore()
             store.updateFocus(candidateIndex: index, isOnTailCard: false)
             images.load(index: index, candidate: presented.candidates[index])
             images.prefetch(around: index, candidates: presented.candidates)
@@ -172,22 +161,49 @@ struct PickerView: View {
             // 让缓存预算形同虚设（见 `ImageLoader.trim`）。
             images.trim(around: index)
         case .tail:
-            // 滑到末尾只是停在按钮上：不请求、不交还前台（KTD6）。
+            confirmedIndex = nil
             store.updateFocus(candidateIndex: nil, isOnTailCard: true)
             images.trim(around: presented.candidates.count - 1)
+            scheduleAutoMore()
         }
+    }
+
+    /// 滑到尾部就自动续加载，不再需要按一下按钮。
+    ///
+    /// 延迟是必要的：分页落定与「用户真的想往下走」不是一回事，快速划过末尾
+    /// 不该换回一次前台往返（那是整个流程里最贵的一步）。
+    private func scheduleAutoMore() {
+        guard layout.tailKind == .more else { return }
+        cancelAutoMore()
+        autoMoreTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled else { return }
+            store.requestMoreFromTail()
+        }
+    }
+
+    private func cancelAutoMore() {
+        autoMoreTask?.cancel()
+        autoMoreTask = nil
     }
 
     private func step(by delta: Int) {
         guard let next = layout.page(steppingFrom: currentPage, by: delta) else { return }
         currentPage = next
     }
-}
 
-/// `fullScreenCover(item:)` 要一个 Identifiable，下标包一层。
-private struct ConfirmTarget: Identifiable {
-    let index: Int
-    var id: Int { index }
+    /// 顶栏的渐隐底。没有它，浅色图片上的「取消」和序号会糊成一片。
+    private var topScrim: some View {
+        LinearGradient(
+            colors: [.black.opacity(0.6), .clear],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .frame(height: 150)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .ignoresSafeArea(edges: .top)
+        .allowsHitTesting(false)
+    }
 }
 
 // MARK: - 顶部栏
@@ -204,61 +220,71 @@ struct PickerTopBar: View {
     let onCancel: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Button(action: onCancel) {
                 Image(systemName: "xmark")
-                    .font(.body.weight(.semibold))
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(.black.opacity(0.32), in: Circle())
             }
             .buttonStyle(.plain)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
             .accessibilityLabel("取消")
             .accessibilityHint("放弃本次选择，回到快捷指令")
 
             // 调用方没给标题就留空，不代填名称（AE13）。
             Text(title ?? "")
-                .font(.headline)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity)
 
             Text(positionText)
-                .font(.subheadline.monospacedDigit())
+                .font(.caption.monospacedDigit().weight(.medium))
+                .foregroundStyle(.white)
                 .lineLimit(1)
                 .fixedSize()
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(.black.opacity(0.32), in: Capsule())
                 .layoutPriority(1)
-                .foregroundStyle(.secondary)
                 .accessibilityLabel(positionAccessibilityLabel)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
         .frame(minHeight: 44)
     }
 }
 
 // MARK: - 尾部状态卡
 
-/// 列表末尾的状态卡。它不占序号，滑到它不发起任何请求（KTD6、KTD12）。
+/// 列表末尾的状态卡。它不占序号，也不是一个按钮：滑到它就自动续加载（R10a）。
 struct TailCardView: View {
 
     let kind: PickerLayout.TailKind
-    let onRequestMore: () -> Void
 
     var body: some View {
-        VStack(spacing: 16) {
+        ZStack {
+            Color.black
             switch kind {
             case .more:
-                Button("还有更多") { onRequestMore() }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .accessibilityHint("把下一批候选项加载进来，然后回到快捷指令等待")
-
+                VStack(spacing: 14) {
+                    ProgressView()
+                        .controlSize(.large)
+                        .tint(.white)
+                    Text("正在加载下一批…")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.7))
+                }
             case .exhausted:
                 Text("已无更多")
                     .font(.headline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.white.opacity(0.55))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.secondarySystemBackground))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(kind == .more ? "正在加载下一批" : "已无更多")
     }
 }
