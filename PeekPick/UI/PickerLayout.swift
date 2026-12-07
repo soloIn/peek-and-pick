@@ -24,8 +24,6 @@ struct PickerLayout: Equatable {
     let pages: [Page]
     let initialPage: Page
     let tailKind: TailKind
-    let positionText: String
-    let positionAccessibilityLabel: String
     let title: String?
 
     init(presented: SessionStore.Presented) {
@@ -36,11 +34,6 @@ struct PickerLayout: Equatable {
         self.pages = pages
         self.tailKind = presented.hasMore ? .more : .exhausted
         self.title = presented.title
-        self.positionText = PositionIndicator.text(
-            current: presented.currentOrdinal,
-            loaded: presented.loadedCount
-        )
-        self.positionAccessibilityLabel = Self.accessibilityLabel(for: presented)
 
         if count == 0 {
             // 空批次不会呈现选择器，这里只是别让初始页落在不存在的下标上。
@@ -53,13 +46,6 @@ struct PickerLayout: Equatable {
         }
     }
 
-    private static func accessibilityLabel(for presented: SessionStore.Presented) -> String {
-        guard let current = presented.currentOrdinal, presented.loadedCount > 0 else { return "" }
-        if presented.hasMore {
-            return "第 \(current) 项，已加载 \(presented.loadedCount) 项，还有更多"
-        }
-        return "第 \(current) 项，共 \(presented.loadedCount) 项"
-    }
 
     /// 容器级「上一张 / 下一张」的落点。`nil` 表示原地不动。
     ///

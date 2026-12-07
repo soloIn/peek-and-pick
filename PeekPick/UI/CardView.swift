@@ -87,7 +87,25 @@ struct CardView: View {
         }
     }
 
-    // MARK: 贴卡的那件东西
+    // MARK: 贴卡的两件东西
+
+    /// 序号悬浮在图片左上角，跟着图走。
+    ///
+    /// 它一度被搬到顶栏右上（那里写成「3 / 12」），理由是同一件事不该说两遍。现在顶栏整条撤掉了——
+    /// 系统在快捷指令运行时会在屏幕最上面画自己的一条，我们只能让开——于是这个数回到卡片上：
+    /// 只有贴在图上，它才和「这是哪一张」直接相关；飘在屏幕边缘时，它只是一串和卡片对不上的字符。
+    private var indexBadge: some View {
+        Text("\(position)")
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .foregroundStyle(isConfirmed ? Color.white : Color.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .glassEffect(
+                isConfirmed ? .regular.tint(Color.accentColor) : .regular,
+                in: .capsule
+            )
+            .accessibilityHidden(true)
+    }
 
     /// 文件名压在图片下沿，不占布局。只有图片状态才有意义——文本卡的正文本身就是内容，
     /// 再叠一个名称属于重复信息；失败卡自己已经把名称说清楚了。
@@ -96,9 +114,6 @@ struct CardView: View {
     /// 但卡片本身已经是玻璃材质，再叠一层黑就是在这张卡上又贴了一块不属于它的颜色——
     /// 图片自己的颜色被压暗了一条，而这层东西对「这是哪一张」没有任何贡献。
     /// 代价是亮部照片上白字会偏弱，这一点接受，不再用假底色去补。
-    ///
-    /// 序号**不**贴在卡上：顶栏右上已经有「3 / 12」，同一件事说两遍会让卡片多一个
-    /// 需要解释的元素。卡片靠位置本身表达「这是第几张」——它就在那一屏上。
     private func nameCaption(_ title: String) -> some View {
         Text(title)
             .font(.system(size: 11, weight: .medium))
@@ -124,8 +139,11 @@ struct CardView: View {
                 Image(decorative: image.cgImage, scale: 1, orientation: .up)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    // overlay 贴在图片自己的边界上，不是卡片边界——名称跟着图走，
-                    // 竖图上下有留白时它也不会飘到留白里。
+                    // overlay 贴在图片自己的边界上，不是卡片边界——名称和序号都跟着图走，
+                    // 竖图上下有留白时它们也不会飘到留白里。
+                    .overlay(alignment: .topLeading) {
+                        indexBadge.padding(8)
+                    }
                     .overlay(alignment: .bottom) {
                         if let title = candidate.title {
                             nameCaption(title)

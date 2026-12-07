@@ -30,22 +30,19 @@ struct PickerStateTests {
 
     // MARK: 形态
 
-    @Test("12 项、无续加载 → 首帧在第 1 项，指示「1 / 12」，尾卡是静态提示")
+    @Test("12 项、无续加载 → 首帧在第 1 项，尾卡是静态提示")
     func basicLayout() {
         let layout = PickerLayout(presented: presented(count: 12))
         #expect(layout.pages.count == 13)
         #expect(layout.pages.first == .candidate(0))
         #expect(layout.pages.last == .tail)
         #expect(layout.initialPage == .candidate(0))
-        #expect(layout.positionText == "1 / 12")
         #expect(layout.tailKind == .exhausted)
     }
 
-    @Test("声明还有更多 → 指示不变，尾卡是可续加载的那一张")
+    @Test("声明还有更多 → 尾卡换成可续加载的那一张")
     func hasMoreLayout() {
         let layout = PickerLayout(presented: presented(count: 12, hasMore: true))
-        // 「还有更多」不写进位置指示：那是调用方的语义，用户读不懂也不需要读。
-        #expect(layout.positionText == "1 / 12")
         #expect(layout.tailKind == .more)
     }
 
@@ -54,23 +51,20 @@ struct PickerStateTests {
         let layout = PickerLayout(presented: presented(count: 1))
         #expect(layout.pages == [.candidate(0), .tail])
         #expect(layout.initialPage == .candidate(0))
-        #expect(layout.positionText == "1 / 1")
     }
 
     @Test("从第 5 项重进同一会话 → 首帧落在第 5 项，不是第 1 项（AE7）")
     func resumesAtFocus() {
         let layout = PickerLayout(presented: presented(count: 12, focused: 4))
         #expect(layout.initialPage == .candidate(4))
-        #expect(layout.positionText == "5 / 12")
     }
 
-    @Test("停在尾部状态卡 → 首帧在尾卡，指示仍是「12 / 12」，不清空也不跳成 13（R9）")
+    @Test("停在尾部状态卡 → 首帧在尾卡，序号停在最后一张，不清空也不跳成 13（R9）")
     func tailCardKeepsPosition() {
         let layout = PickerLayout(presented: presented(count: 12, focused: 11, onTail: true))
         #expect(layout.initialPage == .tail)
-        #expect(layout.positionText == "12 / 12")
-        #expect(layout.positionText != "13 / 12")
-        // 尾卡不占序号：页里没有第 13 张候选。
+        // 序号本身由卡片自己显示（`position = index + 1`），这里钉的是"页码表里有几张候选"：
+        // 尾卡不是候选，所以它不产生第 13 张。
         #expect(layout.pages.filter { $0 == .candidate(12) }.isEmpty)
     }
 
@@ -84,18 +78,6 @@ struct PickerStateTests {
     func focusIsClamped() {
         let layout = PickerLayout(presented: presented(count: 5, focused: 99))
         #expect(layout.initialPage == .candidate(4))
-    }
-
-    @Test(
-        "位置指示的朗读标签说清「在第几项」与「共多少」",
-        arguments: [
-            (false, "第 5 项，共 12 项"),
-            (true, "第 5 项，已加载 12 项，还有更多")
-        ]
-    )
-    func positionAccessibilityLabel(hasMore: Bool, expected: String) {
-        let layout = PickerLayout(presented: presented(count: 12, hasMore: hasMore, focused: 4))
-        #expect(layout.positionAccessibilityLabel == expected)
     }
 
     // MARK: 交互

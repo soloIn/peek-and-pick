@@ -97,7 +97,12 @@ final class PeekPickUITests: XCTestCase {
 
         let fourth = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '第四张'")).firstMatch
         XCTAssertTrue(fourth.waitForExistence(timeout: 20), "新一批到达后应当滑到它的第一张")
-        XCTAssertTrue(app.staticTexts["第 4 项，共 5 项"].exists, "位置指示应当跟着走到 4 / 5")
+        // 位置指示从顶栏搬回了卡片：顶栏整条撤掉之后，序号读在卡片自己的标签里。
+        XCTAssertTrue(
+            app.buttons.matching(NSPredicate(format: "label CONTAINS '第 4 项，共 5 项'"))
+                .firstMatch.exists,
+            "序号应当跟着走到第 4 项"
+        )
     }
 
     /// 探针模式（`-exitProbeSystem`）是拿去真机做实验的，屏幕上必须真的出现读数：

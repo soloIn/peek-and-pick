@@ -40,6 +40,12 @@ struct PickerView: View {
 
     private var layout: PickerLayout { PickerLayout(presented: presented) }
 
+    /// 顶部让给系统那一条的高度，从安全区下沿算起。
+    ///
+    /// 真机截图量的：那条的下沿在屏幕顶往下约 100pt，安全区顶 47pt，差 53。
+    /// 多给 1pt 免得贴着。
+    private static let systemClearance: CGFloat = 54
+
     var body: some View {
         ZStack {
             // 底色交回系统：深色模式纯黑、浅色模式纯白。卡片的层次由玻璃自己给，
@@ -48,22 +54,14 @@ struct PickerView: View {
                 .fill(.background)
                 .ignoresSafeArea()
 
-            GeometryReader { _ in
-                VStack(spacing: 0) {
-                    PickerTopBar(
-                        title: layout.title,
-                        positionText: layout.positionText,
-                        positionAccessibilityLabel: layout.positionAccessibilityLabel,
-                        onCancel: {
-                            // 顶栏取消是明确动作，先记一次交互再收口——收口本身会停表。
-                            store.noteInteraction()
-                            store.cancelByUser()
-                        }
-                    )
-                    pager
-                }
+            pager
+                // 顶部让位。系统在快捷指令运行时会画自己的一条（返回入口 + 停止按钮），
+                // 它压在安全区下方、约 60pt 高，App 内既删不掉也关不上：`IntentSystemContext`
+                // 只有 currentMode / isVoiceOnly / locale / preciseTimestamp，
+                // 判不出「从哪儿发起」，因此也没法只在它出现时才让。
+                // 只能一直让：数值来自真机截图量到的下沿（屏幕顶往下约 100pt，安全区顶 47pt）。
+                .padding(.top, Self.systemClearance)
                 .allowsHitTesting(store.dismissal == nil)
-            }
         }
         // 收尾动作挂在**整块**上，连底色一起淡：只淡内容而留着底色，底下那张空态就露不出来，
         // 屏幕会先空一拍再让空态自己淡入。底色和空态是同一个系统色，一起淡掉看不出区别。
@@ -133,7 +131,10 @@ struct PickerView: View {
         // 容器级的「上一张 / 下一张」：KTD7 放弃 `TabView` 之后必须自补的三件之一。
         // 缺了它，读屏用户在 100 张里只能一张张拉焦点过去。
         .accessibilityElement(children: .contain)
+        // 标签保持「候选项」，标题走 value：顶栏撤掉之后标题没有位置可站，
+        // 但它对读屏仍是有用的上下文（「这些候选项是干什么用的」）。
         .accessibilityLabel("候选项")
+        .accessibilityValue(layout.title ?? "")
         .accessibilityAction(named: Text("下一张")) { step(by: 1) }
         .accessibilityAction(named: Text("上一张")) { step(by: -1) }
     }
@@ -263,61 +264,6 @@ struct PickerView: View {
     private var exitScale: CGFloat { exitPhase == .away ? 0.97 : 1 }
 
     private var exitOpacity: Double { exitPhase == .away ? 0 : 1 }
-}
-
-// MARK: - 顶部栏
-
-/// 左取消、中标题、右位置指示（R9）。
-///
-/// 三段都是玻璃：和卡片同一套材质，界面里不再有两种「浮起来」的语法。
-/// 颜色一律 `.primary`——卡片是玻璃、底色跟系统走，写死白字在浅色模式下会消失。
-///
-/// 超大字号下三段塞不进 375pt，规则定死在这里：始终单行，标题尾部截断，
-/// 位置指示永不截断且优先占位，取消退为仅图标但保留 44×44 触摸区（U9）。
-struct PickerTopBar: View {
-
-    let title: String?
-    let positionText: String
-    let positionAccessibilityLabel: String
-    let onCancel: () -> Void
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Button(action: onCancel) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 34, height: 34)
-                    .glassEffect(.regular.interactive(), in: .circle)
-            }
-            .buttonStyle(.plain)
-            .frame(width: 44, height: 44)
-            .contentShape(Rectangle())
-            .accessibilityLabel("取消")
-            .accessibilityHint("放弃本次选择，回到快捷指令")
-
-            // 调用方没给标题就留空，不代填名称（AE13）。
-            Text(title ?? "")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity)
-
-            Text(positionText)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .fixedSize()
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .glassEffect(.regular, in: .capsule)
-                .layoutPriority(1)
-                .accessibilityLabel(positionAccessibilityLabel)
-        }
-        .padding(.horizontal, 14)
-        .frame(height: 44)
-    }
 }
 
 // MARK: - 尾部状态卡
