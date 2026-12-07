@@ -37,8 +37,14 @@ enum SystemExitProbe {
     /// 把启动参数转成持久开关。只能在 `App.init` 里调一次。
     static func syncLaunchArguments() {
         let arguments = ProcessInfo.processInfo.arguments
-        if arguments.contains("-exitProbeSystem") { isEnabled = true }
-        if arguments.contains("-exitProbeSystemOff") { isEnabled = false }
+        let isSeededUITest = arguments.contains { $0.hasPrefix("-uiTestSeed") }
+        if arguments.contains("-exitProbeSystem") {
+            isEnabled = true
+        } else if arguments.contains("-exitProbeSystemOff") || isSeededUITest {
+            // seed 启动一律关掉探针：上一条 UI 测试可能把开关留在盘上，
+            // 而「两次点按要看到收尾话」那条断言在探针模式下必然不成立。
+            isEnabled = false
+        }
     }
 
     private static var watchdog: Task<Void, Never>?

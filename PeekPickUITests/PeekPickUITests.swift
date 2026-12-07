@@ -100,6 +100,35 @@ final class PeekPickUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["第 4 项，共 5 项"].exists, "位置指示应当跟着走到 4 / 5")
     }
 
+    /// 探针模式（`-exitProbeSystem`）是拿去真机做实验的，屏幕上必须真的出现读数：
+    /// 侧载的包没有 Console 可看，这一行字就是那条实验唯一的输出。
+    /// 所以这里按「2 秒窗口走完」的原文断言，改文案或改窗口都该让这条红。
+    @MainActor
+    func testProbeModeShowsVerdictOnScreen() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiTestSeed", "-exitProbeSystem"]
+        app.launch()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20))
+
+        let card = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '第一张'")).firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 10), "首帧就该是第一张")
+        card.tap()
+        card.tap()
+
+        // 读数是判定，不是那句「已交回」——收尾话属于产品行为，实验里要它消失。
+        let verdict = app.staticTexts
+            .matching(NSPredicate(format: "label CONTAINS %@", "没被收走"))
+            .firstMatch
+        XCTAssertTrue(verdict.waitForExistence(timeout: 15), "探针应当把判定写到屏幕上")
+        XCTAssertFalse(
+            app.staticTexts
+                .matching(NSPredicate(format: "label CONTAINS %@", "已交回"))
+                .firstMatch.exists,
+            "探针模式下不该出现收尾话"
+        )
+        XCTAssertFalse(app.scrollViews["候选项"].exists, "终态之后选择器不该还在")
+    }
+
     @MainActor
     private func launchSeeded(resume: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
