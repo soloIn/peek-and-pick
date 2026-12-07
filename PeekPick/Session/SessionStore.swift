@@ -124,9 +124,13 @@ final class SessionStore: ObservableObject {
     /// 才有东西可以动。到点之后才交回空态。
     @Published private(set) var dismissal: Dismissal?
 
-    /// 退场时长。要略长于动画本身，否则卡片飞到一半画面就被抽走。
-    /// 可注入是为了让单测不必真的等半秒。
-    var dismissalDuration: Duration = .milliseconds(620)
+    /// 收尾时长。与动画本身对齐，只多 10ms 收个尾。
+    ///
+    /// 这个数不是随便定的：动画是 220ms 的收缩淡出，空态在 `presented` 变 nil 之后才开始淡入。
+    /// 上一版留了 140ms 余量（360ms），录屏逐帧看下来就是——卡片已经没了，空态还没来，
+    /// 中间整整两帧纯黑。那不是「留白」，是画面断了一下。对齐之后两段接上，中间不留黑场。
+    /// 可注入是为了让单测不必真的等这么久。
+    var dismissalDuration: Duration = .milliseconds(230)
 
     /// 上一轮怎么结束的。退场动画结束后屏幕回到空态，这句话是那段空白的唯一交代：
     /// 「选了 / 取消了」都要说，否则用户会以为刚才那一下没成。

@@ -48,7 +48,7 @@ struct PickerView: View {
                 .fill(.background)
                 .ignoresSafeArea()
 
-            GeometryReader { proxy in
+            GeometryReader { _ in
                 VStack(spacing: 0) {
                     PickerTopBar(
                         title: layout.title,
@@ -62,13 +62,18 @@ struct PickerView: View {
                     )
                     pager
                 }
-                // 退场的三件事都挂在整块界面（含顶栏）上，因为它是一张浮窗，不是一张卡：
-                // 顶栏留在原地而卡片飞走，看起来像排版散架。
-                .scaleEffect(exitScale, anchor: .bottom)
-                .offset(y: exitOffset(in: proxy.size.height))
+                // 收尾动作挂在整块界面（含顶栏）上，因为它是一张浮窗，不是一张卡：
+                // 顶栏留着而卡片独自变形，看起来像排版散架。
+                .scaleEffect(exitScale)
+                .opacity(exitOpacity)
                 .allowsHitTesting(store.dismissal == nil)
             }
         }
+        // 触觉是这一屏唯一不用看就能确认的事：定格一下、收口一下。
+        // 没有它，用户在滑到第 7 张时点两下，只能靠眼睛去数描边有没有出现。
+        // 收口那一下要带条件：`dismissal` 半秒后会被清空，不筛的话收尾态还会再震一次。
+        .sensoryFeedback(.selection, trigger: confirmedIndex)
+        .sensoryFeedback(.success, trigger: store.dismissal) { _, new in new != nil }
         .onAppear {
             // 冷启动时意图可能比视图先收口（极快的一次点按），那时退场已经开始。
             if store.dismissal != nil { playExit() }
@@ -240,39 +245,24 @@ struct PickerView: View {
     /// 只有在减弱动态效果下才退化为一次短淡出——那种设置下位移本身就不该发生。
     private func playExit() {
         guard exitPhase == .idle else { return }
-        if reduceMotion {
-            withAnimation(.easeOut(duration: 0.18)) { exitPhase = .away }
-            return
-        }
-        withAnimation(.easeOut(duration: 0.10)) { exitPhase = .lift }
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(100))
-            withAnimation(.spring(response: 0.40, dampingFraction: 0.92)) {
-                exitPhase = .away
-            }
+        withAnimation(.easeOut(duration: reduceMotion ? 0.18 : 0.22)) {
+            exitPhase = .away
         }
     }
 
+    /// 收尾只有两拍：停着，然后收缩淡出。没有位移。
+    ///
+    /// 上一版是「先抬起、再向底边缩小滑出屏幕」。它看起来像退场，实际不是：App 没有离开，
+    /// 屏幕还在我们手上，用户仍要自己上滑或点左上角回去（系统不接手，真机探针已确认）。
+    /// 一个向屏幕外飞走的动作在语义上承诺「我要走了」，而下一秒画面还在——承诺没兑现，
+    /// 比不做动画更容易让人误以为已经切到别处。改成收缩淡出，它说的是「这件事办完了」。
     private enum ExitPhase {
-        case idle, lift, away
+        case idle, away
     }
 
-    private var exitScale: CGFloat {
-        switch exitPhase {
-        case .idle: 1
-        case .lift: 1.012
-        case .away: 0.94
-        }
-    }
+    private var exitScale: CGFloat { exitPhase == .away ? 0.97 : 1 }
 
-    private func exitOffset(in height: CGFloat) -> CGFloat {
-        switch exitPhase {
-        case .idle: 0
-        case .lift: -10
-        // 多给 6%：缩放之后整块比屏幕略矮，按 100% 位移会在底边留一道缝。
-        case .away: height * 1.06
-        }
-    }
+    private var exitOpacity: Double { exitPhase == .away ? 0 : 1 }
 }
 
 // MARK: - 顶部栏

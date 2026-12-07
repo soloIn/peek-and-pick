@@ -41,7 +41,7 @@ struct RootView: View {
                     .id(presented.sessionKey)
             }
         }
-        .animation(.easeIn(duration: 0.22), value: store.presented == nil)
+        .animation(.easeIn(duration: 0.18), value: store.presented == nil)
         .onChange(of: store.sessionGeneration) { _, _ in
             // 只在「真的换了一轮」时丢位图。监听 sessionKey 会把续加载也算成换轮
             // （它会经过 A -> nil -> A），于是用户滑到末尾自动加载回来时整屏重下。
