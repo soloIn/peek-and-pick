@@ -72,6 +72,16 @@ struct PickerView: View {
                 // 判不出「从哪儿发起」，因此也没法只在它出现时才让。
                 // 只能一直让：数值来自真机截图量到的下沿（屏幕顶往下约 100pt，安全区顶 47pt）。
                 .padding(.top, Self.systemClearance)
+                // 上面让掉的，从下面找回来。卡片容器的底边不留在安全区上沿，
+                // 而是一路长到屏幕底（只留那一圈 8pt 内缩），home indicator 浮在玻璃上。
+                //
+                // 为什么不「整体下移」：卡片原本就顶到安全区下沿，再整体挪 54pt，
+                // 底边会出屏 20pt 以上——那不是在屏幕上移动，是把卡切掉一截。
+                // 容器能做的只有「变矮」，所以只能从底部把高度补回来。
+                //
+                // 补回来的这 43pt 对超长竖图是实打实的分辨率：那类图受高度约束，
+                // 卡片矮一截，图就跟着小一圈。普通横图、4:3 竖图受宽度约束，不受影响。
+                .ignoresSafeArea(edges: .bottom)
                 .allowsHitTesting(store.dismissal == nil)
         }
         // 收尾动作挂在**整块**上，连底色一起淡：只淡内容而留着底色，底下那张空态就露不出来，
@@ -107,8 +117,9 @@ struct PickerView: View {
             LazyHStack(spacing: 0) {
                 ForEach(layout.pages, id: \.self) { page in
                     pageView(page)
-                        // 卡片内缩。竖图的图片宽度会少 20pt，但它的高度本来就不受屏高限制，
-                        // 所以看得见的图并没有变小——消失的只是那圈「什么都没有」。
+                        // 卡片内缩。左右各 10pt 是所有图都要付的：图片受宽度约束时，
+                        // 这点内缩就是图上实打实少掉的 20pt。上下各 8pt 只落在
+                        // 「高度受限」的超长竖图上——普通横图、4:3 图上下都是空白。
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                         .containerRelativeFrame(.horizontal)
