@@ -247,7 +247,7 @@ sequenceDiagram
 - iOS 27、Swift 6 严格并发；核心层禁用 SwiftUI / UIKit / AppIntents，因此磁盘层与编码器都在 `PeekPickCore`，日志也不在核心层新增 `os` 依赖。
 - App target 用文件系统同步组（`PeekPick.xcodeproj/project.pbxproj:37-52`），新文件放进目录即入 target；`PeekPickCore` 用 SwiftPM 默认路径，亦不必改 `Package.swift`。
 - 全仓没有 `UserDefaults` / `@AppStorage`；500MB 写成 `DiskCacheBudget.standardBytes = 500 * 1024 * 1024`，照 `ImageCacheBudget` 的做法由单测钉数值。
-- 本仓库的开发环境里 `xcodebuild` 在沙箱下跑不起来（`sandbox_apply: Operation not permitted`）；核心用 `swift test`，App 侧测试与真机清单按 `docs/plans/2026-12-06-1050-feat-ios-preview-picker-plan.md` 的同一约定处理。
+- 本仓库进程树里 `sandbox-exec` 一律被拒（`sandbox_apply: Operation not permitted`），编译器给宏插件起的 `swift-plugin-server` 因此无法启动；App target 一律走 `scripts/app.sh`（`build` / `test`），它用 `-plugin-path` 换成进程内加载宏库。真机清单仍按 `docs/plans/2026-12-06-1050-feat-ios-preview-picker-plan.md` 的同一约定处理。
 - 磁盘层由 `RootView` 装配并注入 `ImageLoader`；测试默认不注入（`disk: nil`），既有用例保持不落盘、互不共享目录。
 
 ### Sequencing
@@ -360,12 +360,12 @@ U1 先改身份；U2 建磁盘层并定下目录版本；U3 依赖 U2 的版本�
 | 层面 | 手段 | 覆盖 |
 |---|---|---|
 | 核心逻辑 | `swift test --package-path PeekPickCore --disable-sandbox` | U1 的身份与去重；U2 的存取、淘汰、损坏恢复、版本目录；U3 的编码口径；U4 的三段查找与落盘时序 |
-| 意图与会话 | `xcodebuild test -project PeekPick.xcodeproj -scheme PeekPick -destination 'platform=iOS Simulator'` | U5 的整批拒绝、原因映射、参数装配；U6 的文案与可见性 |
+| 意图与会话 | `scripts/app.sh test`（即带 `-plugin-path` 的 `xcodebuild test`） | U5 的整批拒绝、原因映射、参数装配；U6 的文案与可见性 |
 | 返回契约 | iOS 27 意图测试框架（UI 测试包，按 bundle id 寻址） | 新取消原因在快捷指令侧的取值与文案 |
 | 平台行为 | 真机手动清单（下表） | 跨会话命中、系统清理后的退化、500MB 边界 |
 | 构建环境受限时 | 一个临时 macOS 台架包：不依赖 SwiftUI 的 App 源文件与同名测试一起 `swift test` | U5、U6 里与界面无关的部分；渲染与手势仍需真机 |
 
-开发机上 `xcodebuild` 在沙箱下跑不起来（`sandbox_apply: Operation not permitted`）。核心测试是常跑的那一层；App 侧用例在没有模拟器的环境里只能标注未执行，不能当成已通过。U1 与 U5 改的是 App 侧用例的构造方式（候选要带标识、`BatchRequest` 要带 `cacheKeys`），四个受影响的文件必须在能跑 `xcodebuild` 的机器上复跑：`ImageLoaderTests`、`RootStateTests`、`ConfirmStateTests`、`PickerStateTests`、`SessionStoreTests`。
+App target 必须经 `scripts/app.sh`（`build` / `test`）构建，裸跑 `xcodebuild` 会在每个 `@State` 上报错。真实原因是编译器给宏插件分配进程时会用 `sandbox-exec` 包住 `swift-plugin-server`，而本机进程树里 `sandbox_apply` 一律返回 EPERM（连裸的 `sandbox-exec` 都 exit 71），服务端起不来、前端收到空响应，于是报成 `produced malformed response`——**不是插件坏了**。脚本加 `-plugin-path` 让编译器在自己进程里加载同一批宏库，命令行里能看到 `-load-resolved-plugin` 取代了 `-external-plugin-path`。核心层不受影响：`swift test` 走工具链自带的进程内插件，本来就不过沙箱。U1 与 U5 改的是 App 侧用例的构造方式（候选要带标识、`BatchRequest` 要带 `cacheKeys`），五个受影响的文件已经在这条路上复跑过：`ImageLoaderTests`、`RootStateTests`、`ConfirmStateTests`、`PickerStateTests`、`SessionStoreTests`。
 
 **真机清单（每次改动缓存链路后重跑）**
 
@@ -382,7 +382,7 @@ U1 先改身份；U2 建磁盘层并定下目录版本；U3 依赖 U2 的版本�
 ## Definition of Done
 
 - R1–R18 全部为真：身份只来自 `keys`、磁盘命中不联网、500MB 单池 FIFO、`keys` 不合法整批拒绝、空态可看可清。
-- `swift test --package-path PeekPickCore --disable-sandbox` 全绿；App 侧测试在可跑的机器上全绿，未跑的在交付说明里写明。
+- `swift test --package-path PeekPickCore --disable-sandbox` 全绿；`scripts/app.sh test` 在模拟器上全绿。
 - 真机清单 a–g 至少各跑通一次，命中与淘汰的观察结果记在交付说明里。
 - 单测钉住三个常量：90MB 内存预算不变、500MB 磁盘上限、64 条内存条目上限。
 - 没有调试残留：不用的子预算、临时计数、实验分支与临时目录都在合并前删掉；测试写的临时目录用 `defer` 清掉。

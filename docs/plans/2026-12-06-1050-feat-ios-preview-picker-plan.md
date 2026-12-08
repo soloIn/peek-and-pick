@@ -778,7 +778,7 @@ handleBatch(候选, 名称, 标识, 会话标识, 还有更多, 标题):
 | 层面 | 手段 | 覆盖 |
 |---|---|---|
 | 核心逻辑 | `swift test --package-path PeekPickCore`（本机需 `--disable-sandbox`） | U2 的全部场景；U5 的去重、重试、失败分类、缓存账目；U6 的落盘、唯一文件名、回调即删 |
-| 意图与会话 | `xcodebuild test -scheme PeekPick`（模拟器） | U3、U4、U7、U8、U9、U10 的单元场景；U5 的 `URLSession` 接线；U6 在卡片上的出图与退化 |
+| 意图与会话 | `scripts/app.sh test`（模拟器；即带 `-plugin-path` 的 `xcodebuild test`） | U3、U4、U7、U8、U9、U10 的单元场景；U5 的 `URLSession` 接线；U6 在卡片上的出图与退化 |
 | 构建环境受限时的替代 | 一个临时的 macOS 台架包：把不依赖 SwiftUI 的 App 源文件（会话表、加载器、布局、分页形态、日志）与同名测试一起编译后 `swift test` | U3、U7、U8、U9、U10 里与界面无关的部分；U5 的 `URLSession` 接线（真发起请求的部分仍未覆盖） |
 | 返回契约 | iOS 27 的意图测试框架（放在 UI 测试包里，用 bundle id 按字符串寻址） | U4 的返回字段与空批次分支；真实前台流程跑不了，因为它会一直等到人点按钮 |
 | 平台行为 | 真机手动清单 | 下表 |
@@ -786,7 +786,7 @@ handleBatch(候选, 名称, 标识, 会话标识, 还有更多, 标题):
 
 U5 与 U6 各有一半落在 App 侧，两侧都要有归属——只挂在 `swift test` 上，缩略图渲染坏掉时两套测试会同时全绿。
 
-构建这一层要给后来者留一句话：本仓库的开发环境里 `sandbox-exec` 不可用，`xcodebuild` 连包解析都过不去（`sandbox_apply: Operation not permitted`），所以上面第二行从未被执行过。替代手段是第三行——它真的跑过，也确实抓到过三处「只写不跑就发现不了」的时序错误；但它不覆盖任何渲染、手势与无障碍，那些仍然只能在模拟器与真机上验。
+构建这一层要给后来者留一句话：本仓库的进程树里 `sandbox-exec` 一律被拒（`sandbox_apply: Operation not permitted`），编译器给宏插件起的 `swift-plugin-server` 就起不来，裸跑 `xcodebuild` 会在每个 `@State` 上报 `produced malformed response`。这只是包装宏插件的方式受环境限制，**不是插件坏了**——`scripts/app.sh` 用 `-plugin-path` 让编译器在自己进程里加载同一批宏库，第二行因此是能跑的（App 侧测试已在模拟器上全绿，`@State` 之类照常展开）。第三行那个 macOS 台架包是在找到这条路之前用的：不覆盖任何渲染、手势与无障碍，那些仍然只能在模拟器与真机上验。
 
 **真机清单（每次改动前台相关代码后重跑）**
 
