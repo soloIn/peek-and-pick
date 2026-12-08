@@ -61,10 +61,11 @@ struct IntentContractTests {
     /// 原来的辅助函数 `new` 了一个只喂 `rawItems` 的 `BatchRequest`，
     /// 把 `titles` 与 `passthroughIDs` 写反、或把会话标识写死空串，全线测试照绿，
     /// 而快捷指令会拿到错的名称与透传标识。
-    @Test("六个参数按位装配成请求：名称与标识不串位，缺省值有兜底（R5、R6）")
+    @Test("逐项参数按位装配成请求：名称、透传标识与缓存标识都不串位（R5、R6、R14）")
     func parametersMapIntoRequestByPosition() {
         let intent = PeekPickChooseIntent()
         intent.candidates = ["https://example.com/1.jpg", "https://example.com/2.jpg"]
+        intent.keys = ["c-1", "c-2"]
         intent.titles = ["第一张", "第二张"]
         intent.passthroughIDs = ["id-1", "id-2"]
         intent.sessionIdentifier = "会话-9"
@@ -79,6 +80,10 @@ struct IntentContractTests {
         #expect(request.candidates[0].passthroughID == "id-1")
         #expect(request.candidates[1].passthroughID == "id-2")
         #expect(request.candidates[0].rawValue == "https://example.com/1.jpg")
+        // 缓存标识两边都要给：只看一边会变成「长度校验通过、缓存却全部落空」。
+        #expect(request.cacheKeys == ["c-1", "c-2"])
+        #expect(request.candidates[0].cacheIdentity == "c-1")
+        #expect(request.candidates[1].cacheIdentity == "c-2")
         #expect(request.sessionIdentifier == "会话-9")
         #expect(request.hasMore)
         #expect(request.title == "挑一张")
@@ -88,6 +93,7 @@ struct IntentContractTests {
     func optionalParametersFallBack() {
         let intent = PeekPickChooseIntent()
         intent.candidates = ["纯文本候选"]
+        intent.keys = nil
         intent.titles = nil
         intent.passthroughIDs = nil
         intent.sessionIdentifier = nil
@@ -100,6 +106,9 @@ struct IntentContractTests {
         #expect(request.candidates[0].title == nil)
         // 标识缺失时回退为候选项原文（R5）。
         #expect(request.candidates[0].passthroughID == "纯文本候选")
+        // 缓存标识缺席就是空的：它不借用透传标识，也不借用原文（R1）。
+        #expect(request.cacheKeys.isEmpty)
+        #expect(request.candidates[0].cacheIdentity == nil)
         #expect(request.sessionIdentifier.isEmpty)
         #expect(!request.hasMore)
         #expect(request.title == nil)
@@ -123,6 +132,7 @@ struct IntentContractTests {
     func hasMoreAcceptsBoundTexts(raw: String?, expected: Bool) {
         let intent = PeekPickChooseIntent()
         intent.candidates = ["a"]
+        intent.keys = ["a"]
         intent.hasMore = raw
 
         #expect(intent.makeRequest().hasMore == expected)
@@ -130,12 +140,15 @@ struct IntentContractTests {
 
     private func resolve(
         rawItems: [String],
+        keys: [String]? = nil,
         session: String = "",
         using store: SessionStore
     ) async -> PickOutcome {
         // 参数存储走 `@Parameter` 的引用盒，属性赋值不改变这个绑定本身，所以是 `let`。
         let intent = PeekPickChooseIntent()
         intent.candidates = rawItems
+        // 默认按位配齐：这些用例要验的是别的分支，不该被长度校验拦下。
+        intent.keys = keys ?? rawItems
         intent.titles = nil
         intent.passthroughIDs = nil
         intent.sessionIdentifier = session.isEmpty ? nil : session
@@ -163,6 +176,44 @@ struct IntentContractTests {
         )
         #expect(outcome == .cancelled(.unknownSession))
         #expect(store.presented == nil, "认不出的标识不该重新弹窗")
+    }
+
+    @Test("五条候选只给四条标识：不呈现选择器，原因与「无候选项」可区分（AE3）")
+    func mismatchedKeyCountRejectsTheBatch() async {
+        let store = SessionStore()
+        let items = (1...5).map { "https://example.com/\($0).jpg" }
+        let outcome = await resolve(rawItems: items, keys: Array(items.prefix(4)), using: store)
+
+        #expect(outcome == .cancelled(.invalidCacheKeys))
+        #expect(outcome != .cancelled(.emptyInitialBatch))
+        #expect(store.presented == nil, "整批拒了就不该留下选择器")
+    }
+
+    @Test("一条标识都没给：同样整批拒绝，不会被当成空批次放过")
+    func missingKeysAreNotSilentlyIgnored() async {
+        let store = SessionStore()
+        let outcome = await resolve(rawItems: ["a.jpg", "b.jpg", "c.jpg"], keys: [], using: store)
+
+        #expect(outcome == .cancelled(.invalidCacheKeys))
+        #expect(store.presented == nil)
+    }
+
+    /// R3 的显式用例：不靠「实体恰好没有这个字段」默认成立。
+    @Test("缓存标识只在本地用，绝不随结果回传（R3）")
+    func cacheIdentityNeverAppearsInTheResult() {
+        let candidates = CandidateBatch.build(
+            rawItems: ["https://example.com/1.jpg"],
+            passthroughIDs: ["id-1"],
+            cacheIdentities: ["cache-key-xyz"]
+        )
+        let selection = PickedSelection(candidate: candidates[0], index: 0, batchStart: 0)
+        let entity = ChooseResultEntity(outcome: .picked(selection))
+
+        // 透传标识与缓存标识是两件事，拿错一个在界面上看不出任何异常。
+        #expect(selection.passthroughID == "id-1")
+        let exposed = [entity.content, entity.passthroughID, entity.sessionID]
+        #expect(!exposed.contains("cache-key-xyz"), "缓存标识泄进了回传结果")
+        #expect(candidates[0].cacheIdentity == "cache-key-xyz")
     }
 
     @Test("取消原因两张文案表逐 case 一致")

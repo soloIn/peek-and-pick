@@ -12,14 +12,19 @@ struct SessionStoreTests {
         session: String = "",
         hasMore: Bool = false,
         title: String? = nil,
-        startingOrdinal: Int = 1
+        startingOrdinal: Int = 1,
+        keyCount: Int? = nil
     ) -> SessionStore.BatchRequest {
         let items = (1...max(count, 1)).map { "https://example.com/\($0).jpg" }
+        // 默认按位配齐；`keyCount` 用来造出「长度不齐」那一路。
+        let keys = items.map { "key:\($0)" }
+        let effectiveKeys = Array(keys.prefix(keyCount ?? (count == 0 ? 0 : count)))
         let candidates = count == 0
             ? []
-            : CandidateBatch.build(rawItems: items, startingOrdinal: startingOrdinal)
+            : CandidateBatch.build(rawItems: items, cacheIdentities: effectiveKeys, startingOrdinal: startingOrdinal)
         return SessionStore.BatchRequest(
             candidates: candidates,
+            cacheKeys: effectiveKeys,
             sessionIdentifier: session,
             hasMore: hasMore,
             title: title
@@ -514,6 +519,68 @@ struct SessionStoreTests {
         }
         #expect(store.settleAsCancelled(token: token, reason: .foregroundUnavailable))
         #expect(store.presented == nil)
+    }
+
+    // MARK: 缓存标识（R14–R16）
+
+    @Test("标识长度不齐：整批拒绝，不呈现选择器，原因不是「无候选项」")
+    func mismatchedKeyCountIsRejected() {
+        let store = SessionStore()
+        let install = store.install(request(count: 5, keyCount: 4))
+
+        #expect(install == .immediate(.cancelled(.invalidCacheKeys)))
+        #expect(install != .immediate(.cancelled(.emptyInitialBatch)), "两条原因必须分得开")
+        #expect(store.presented == nil, "整批拒了就不该留下选择器")
+    }
+
+    @Test("三条候选一条标识都没给：与空批次是两条不同的原因")
+    func missingKeysDifferFromEmptyBatch() {
+        let store = SessionStore()
+        #expect(store.install(request(count: 3, keyCount: 0)) == .immediate(.cancelled(.invalidCacheKeys)))
+        // 空批次仍是空批次：零候选零标识，语义不变。
+        #expect(store.install(request(count: 0)) == .immediate(.cancelled(.emptyInitialBatch)))
+    }
+
+    @Test("续加载标识不齐，而原会话在等下一批：同一原因，那张等不出结果的卡被收起（AE7）")
+    func resumeWithMismatchedKeysCollapsesAwaitingSession() {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 3, hasMore: true)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        guard let key = store.presented?.sessionKey else {
+            Issue.record("呈现中应当有会话标识")
+            return
+        }
+        _ = store.settleAsNeedsMore(token: token)
+        #expect(store.presented?.isAwaitingNextBatch == true)
+
+        let install = store.install(request(count: 2, session: key, keyCount: 1))
+        #expect(install == .immediate(.cancelled(.invalidCacheKeys)))
+        #expect(store.presented == nil, "下一批被拒，这张卡就再也交不出结果了")
+    }
+
+    @Test("屏幕上有一张等人点的卡，另一次调用的标识不齐进来：新调用被拒，原卡不动（AE8）")
+    func rejectionLeavesTheLiveSessionUntouched() async {
+        let store = SessionStore()
+        guard case .presenting(let token) = store.install(request(count: 3)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let waiting = Task { await store.waitForSelection(token: token) }
+
+        // 另一次调用带着不齐的标识进来，它不属于屏幕上这个会话。
+        let install = store.install(request(count: 2, session: "另一个会话", keyCount: 1))
+        #expect(install == .immediate(.cancelled(.invalidCacheKeys)))
+
+        #expect(store.presented?.candidates.count == 3, "原会话应当原样留着")
+        #expect(store.pick(candidateIndex: 1), "原来那张卡还能点")
+        let outcome = await waiting.value
+        guard case .picked(let selection) = outcome else {
+            Issue.record("原调用应当拿到选中结果，实际是 \(outcome)")
+            return
+        }
+        #expect(selection.sessionOrdinal == 2)
     }
 }
 

@@ -31,20 +31,35 @@ struct PeekPickApp: App {
             ]
             let models = CandidateBatch.build(
                 rawItems: urls,
-                titles: ["竖图 900×1200", "横图 1200×900", "方图 1000×1000"]
+                titles: ["竖图 900×1200", "横图 1200×900", "方图 1000×1000"],
+                cacheIdentities: urls
             )
             _ = SessionStore.shared.install(
-                SessionStore.BatchRequest(candidates: models, sessionIdentifier: "", hasMore: false, title: "预览与选择")
+                SessionStore.BatchRequest(
+                    candidates: models,
+                    cacheKeys: urls,
+                    sessionIdentifier: "",
+                    hasMore: false,
+                    title: "预览与选择"
+                )
             )
             return
         }
         guard arguments.contains("-uiTestSeed") else { return }
+        let texts = ["第一张", "第二张", "第三张"]
         let models = CandidateBatch.build(
-            rawItems: ["第一张", "第二张", "第三张"],
-            titles: ["第一张", "第二张", "第三张"]
+            rawItems: texts,
+            titles: texts,
+            cacheIdentities: texts
         )
         _ = SessionStore.shared.install(
-            SessionStore.BatchRequest(candidates: models, sessionIdentifier: "", hasMore: true, title: "测试")
+            SessionStore.BatchRequest(
+                candidates: models,
+                cacheKeys: texts,
+                sessionIdentifier: "",
+                hasMore: true,
+                title: "测试"
+            )
         )
         guard arguments.contains("-uiTestSeedResume") else { return }
         // 假装调用方取回了下一批：这一跳以前是「视图被拆掉重建」顺手完成的，
@@ -52,13 +67,21 @@ struct PeekPickApp: App {
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(3))
             guard let key = SessionStore.shared.presented?.sessionKey else { return }
+            let moreTexts = ["第四张", "第五张"]
             let more = CandidateBatch.build(
-                rawItems: ["第四张", "第五张"],
-                titles: ["第四张", "第五张"],
+                rawItems: moreTexts,
+                titles: moreTexts,
+                cacheIdentities: moreTexts,
                 startingOrdinal: 4
             )
             _ = SessionStore.shared.install(
-                SessionStore.BatchRequest(candidates: more, sessionIdentifier: key, hasMore: false, title: "测试")
+                SessionStore.BatchRequest(
+                    candidates: more,
+                    cacheKeys: moreTexts,
+                    sessionIdentifier: key,
+                    hasMore: false,
+                    title: "测试"
+                )
             )
         }
     }

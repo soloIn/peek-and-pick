@@ -14,10 +14,17 @@ struct ConfirmStateTests {
         let candidates = CandidateBatch.build(
             rawItems: (0..<count).map { "https://example.com/\($0 + 1).jpg" },
             titles: (0..<count).map { "第 \($0 + 1) 张" },
-            passthroughIDs: (0..<count).map { "id-\($0 + 1)" }
+            passthroughIDs: (0..<count).map { "id-\($0 + 1)" },
+            cacheIdentities: (0..<count).map { "key-\($0 + 1)" }
         )
         guard case .presenting(let token) = store.install(
-            SessionStore.BatchRequest(candidates: candidates, sessionIdentifier: "", hasMore: false, title: "选一张")
+            SessionStore.BatchRequest(
+                candidates: candidates,
+                cacheKeys: (0..<count).map { "key-\($0 + 1)" },
+                sessionIdentifier: "",
+                hasMore: false,
+                title: "选一张"
+            )
         ) else {
             Issue.record("安装应当呈现")
             return (store, UUID())
@@ -74,9 +81,19 @@ struct ConfirmStateTests {
     @Test("名称为空 → 选中结果不带名称（与卡片同口径，R5）")
     func blankTitleIsNil() async {
         let store = SessionStore()
-        let candidates = CandidateBatch.build(rawItems: ["https://example.com/1.jpg"], titles: [""])
+        let candidates = CandidateBatch.build(
+            rawItems: ["https://example.com/1.jpg"],
+            titles: [""],
+            cacheIdentities: ["key-1"]
+        )
         guard case .presenting(let token) = store.install(
-            SessionStore.BatchRequest(candidates: candidates, sessionIdentifier: "", hasMore: false, title: nil)
+            SessionStore.BatchRequest(
+                candidates: candidates,
+                cacheKeys: ["https://example.com/1.jpg"],
+                sessionIdentifier: "",
+                hasMore: false,
+                title: nil
+            )
         ) else {
             Issue.record("安装应当呈现")
             return

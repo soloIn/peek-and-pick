@@ -84,9 +84,17 @@ struct PickerStateTests {
 
     private func storeWithSession(count: Int, hasMore: Bool = false) -> (SessionStore, UUID) {
         let store = SessionStore()
-        let candidates = CandidateBatch.build(rawItems: (1...count).map { "https://example.com/\($0).jpg" })
+        let items = (1...count).map { "https://example.com/\($0).jpg" }
+        let keys = items.map { "key:\($0)" }
+        let candidates = CandidateBatch.build(rawItems: items, cacheIdentities: keys)
         guard case .presenting(let token) = store.install(
-            SessionStore.BatchRequest(candidates: candidates, sessionIdentifier: "", hasMore: hasMore, title: nil)
+            SessionStore.BatchRequest(
+                candidates: candidates,
+                cacheKeys: keys,
+                sessionIdentifier: "",
+                hasMore: hasMore,
+                title: nil
+            )
         ) else {
             Issue.record("安装应当呈现")
             return (store, UUID())
@@ -151,6 +159,7 @@ struct PickerStateTests {
         guard case .presenting = store.install(
             SessionStore.BatchRequest(
                 candidates: CandidateBatch.build(rawItems: ["https://example.com/13.jpg"], startingOrdinal: 13),
+                cacheKeys: ["https://example.com/13.jpg"],
                 sessionIdentifier: sessionID,
                 hasMore: false,
                 title: nil

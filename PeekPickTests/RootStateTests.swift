@@ -26,6 +26,7 @@ struct RootStateTests {
                 rawItems: items,
                 cacheIdentities: items.map { "key:\($0)" }
             ),
+            cacheKeys: items.map { "key:\($0)" },
             sessionIdentifier: "",
             hasMore: hasMore,
             title: nil

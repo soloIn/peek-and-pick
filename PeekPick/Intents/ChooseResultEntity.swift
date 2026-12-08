@@ -146,6 +146,7 @@ enum CancelReasonValue: String, AppEnum {
     case timedOut
     case unknownSession
     case emptyInitialBatch
+    case invalidCacheKeys
     case foregroundUnavailable
     case noPresenter
 
@@ -165,6 +166,7 @@ enum CancelReasonValue: String, AppEnum {
         .timedOut: DisplayRepresentation(title: "等待超时"),
         .unknownSession: DisplayRepresentation(title: "未知会话"),
         .emptyInitialBatch: DisplayRepresentation(title: "无候选项"),
+        .invalidCacheKeys: DisplayRepresentation(title: "缓存标识无效"),
         .foregroundUnavailable: DisplayRepresentation(title: "无法打开界面"),
         .noPresenter: DisplayRepresentation(title: "界面不可用"),
     ]
@@ -177,6 +179,7 @@ enum CancelReasonValue: String, AppEnum {
         case .timedOut: self = .timedOut
         case .unknownSession: self = .unknownSession
         case .emptyInitialBatch: self = .emptyInitialBatch
+        case .invalidCacheKeys: self = .invalidCacheKeys
         case .foregroundUnavailable: self = .foregroundUnavailable
         case .noPresenter: self = .noPresenter
         }
@@ -190,6 +193,7 @@ enum CancelReasonValue: String, AppEnum {
         case .timedOut: "等待超时"
         case .unknownSession: "未知会话"
         case .emptyInitialBatch: "无候选项"
+        case .invalidCacheKeys: "缓存标识无效"
         case .foregroundUnavailable: "无法打开界面"
         case .noPresenter: "界面不可用"
         }

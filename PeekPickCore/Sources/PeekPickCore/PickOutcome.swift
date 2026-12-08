@@ -58,6 +58,8 @@ public enum PickCancelReason: String, Sendable, CaseIterable, Equatable {
     case unknownSession
     /// 初始批次为空，压根不呈现选择器。
     case emptyInitialBatch
+    /// 缓存标识缺失，或数量与候选项对不上。整批拒绝——静默降级会让调用方的错位永远不被发现。
+    case invalidCacheKeys
     /// 请求转入前台失败。
     case foregroundUnavailable
     /// 没有呈现方。iOS 上不会产生。

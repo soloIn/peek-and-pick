@@ -20,6 +20,17 @@ struct PeekPickChooseIntent: AppIntent {
     @Parameter(title: "候选项列表", description: "远程图片 URL 或纯文本候选项列表")
     var candidates: [String]
 
+    /// 缓存标识。**声明成可留空，是为了让「没给」落成一条可区分的原因**（R15）：
+    /// 真必填的话，Shortcuts 会在动作开始之前就把它拦下，调用方只看得到一条系统错误，
+    /// 看不到我们这句「缓存标识无效」，也就分不清「参数忘了绑定」和「批次本来就空」。
+    ///
+    /// 它与 `passthroughID` 是两件事：这个只决定本地要不要重新下载，绝不随结果回传（R3）。
+    @Parameter(
+        title: "缓存标识",
+        description: "与候选项按位置一一对应的内容标识，只用于本地缓存、不回传；同一标识必须永远指向同一份内容"
+    )
+    var keys: [String]?
+
     @Parameter(title: "名称", description: "与候选项按位置一一对应的显示名称，可留空")
     var titles: [String]?
 
@@ -42,27 +53,33 @@ struct PeekPickChooseIntent: AppIntent {
     @Parameter(title: "窗口标题", description: "选择器顶部中部显示的自定义标题")
     var windowTitle: String?
 
-    /// 三个列表参数必须出现在主摘要行。放任编辑器默认渲染，重新打开这条动作时
+    /// 四个列表参数必须出现在主摘要行。放任编辑器默认渲染，重新打开这条动作时
     /// 已绑定的列表会显示成空白，用户会以为自己绑定丢了（U4）。
     static var parameterSummary: some ParameterSummary {
-        Summary("预览并选择：候选项 \(\.$candidates)，名称 \(\.$titles)，透传标识 \(\.$passthroughIDs)") {
+        Summary("预览并选择：候选项 \(\.$candidates)，缓存标识 \(\.$keys)，名称 \(\.$titles)，透传标识 \(\.$passthroughIDs)") {
             \.$sessionIdentifier
             \.$hasMore
             \.$windowTitle
         }
     }
 
-    /// 六个参数到一次请求的装配。单独抽出来是因为这是名称、透传标识与会话标识
+    /// 七个参数到一次请求的装配。单独抽出来是因为这是名称、透传标识、缓存标识与会话标识
     /// 唯一被对位的地方：把 `titles` 与 `passthroughIDs` 写反、或把会话标识写死空串，
     /// 快捷指令就会拿到错的名称与标识，而界面上看不出任何异常。
+    ///
+    /// 缓存标识两边都要给：`candidates[i].cacheIdentity` 决定取图认谁，`cacheKeys` 决定
+    /// 整批要不要被拒——只给一边，就会变成「长度校验通过、缓存却全部落空」。
     func makeRequest() -> SessionStore.BatchRequest {
+        let cacheKeys = keys ?? []
         let models = CandidateBatch.build(
             rawItems: candidates,
             titles: titles ?? [],
-            passthroughIDs: passthroughIDs ?? []
+            passthroughIDs: passthroughIDs ?? [],
+            cacheIdentities: cacheKeys
         )
         return SessionStore.BatchRequest(
             candidates: models,
+            cacheKeys: cacheKeys,
             sessionIdentifier: sessionIdentifier ?? "",
             hasMore: BooleanFlag.parse(hasMore),
             title: windowTitle
@@ -95,7 +112,7 @@ struct PeekPickChooseIntent: AppIntent {
     ) async -> PickOutcome {
         switch store.install(request) {
         case .immediate(let outcome):
-            // 空初始批次、认不出的会话标识：连前台都不必请求。
+            // 空初始批次、缓存标识不齐、认不出的会话标识：连前台都不必请求。
             return outcome
 
         case .presenting(let token):

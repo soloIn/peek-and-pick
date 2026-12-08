@@ -44,13 +44,23 @@ final class SessionStore: ObservableObject {
     /// 一次调用带进来的东西。候选项已在意图层完成分类。
     struct BatchRequest: Sendable {
         var candidates: [PreviewCandidate]
+        /// 与候选项按位置一一对应的缓存标识。**不给默认值**：漏传要能被编译器一次列全，
+        /// 而不是靠运行时的空数组把失败藏到「缓存好像没生效」里。
+        var cacheKeys: [String]
         /// 空串表示首次调用。
         var sessionIdentifier: String
         var hasMore: Bool
         var title: String?
 
-        init(candidates: [PreviewCandidate], sessionIdentifier: String, hasMore: Bool, title: String?) {
+        init(
+            candidates: [PreviewCandidate],
+            cacheKeys: [String],
+            sessionIdentifier: String,
+            hasMore: Bool,
+            title: String?
+        ) {
             self.candidates = candidates
+            self.cacheKeys = cacheKeys
             self.sessionIdentifier = sessionIdentifier
             self.hasMore = hasMore
             self.title = title
@@ -172,6 +182,16 @@ final class SessionStore: ObservableObject {
         PickerLog.logger(.session).notice(
             "install count=\(request.candidates.count, privacy: .public) hasMore=\(request.hasMore, privacy: .public) session=\(PickerLog.shortID(request.sessionIdentifier), privacy: .public)"
         )
+        // 缓存标识是必填的：缺了、或数量与候选项对不上，就整批拒绝（R14–R16）。
+        //
+        // 这一判放在任何状态改动之前：一次没成立的调用不该去动正在退场的上一轮，
+        // 更不该碰屏幕上那个还等人点的会话（AE8）。
+        if let rejection = cacheKeyRejection(for: request) {
+            PickerLog.logger(.session).notice(
+                "\(PickerLog.describe(rejection), privacy: .public) count=\(request.candidates.count, privacy: .public) keys=\(request.cacheKeys.count, privacy: .public)"
+            )
+            return .immediate(rejection)
+        }
         // 新一批进来意味着屏幕重新开始：上一轮的确认屏挂起状态不能带进来，
         // 否则计时器会被永久挂住，这一批就再也不会超时。
         isIdleSuspended = false
@@ -182,6 +202,28 @@ final class SessionStore: ObservableObject {
             return installFresh(request)
         }
         return resume(request)
+    }
+
+    /// 缓存标识与候选项数量对不上时的拒绝。返回 nil 表示这一批可以继续。
+    ///
+    /// 只在这一处判：`installFresh` 与 `resume` 都从 `install` 进来，一处就够，
+    /// 也保证全仓只有这一个非测试的产生点。
+    private func cacheKeyRejection(for request: BatchRequest) -> PickOutcome? {
+        guard !request.candidates.isEmpty,
+              request.cacheKeys.count != request.candidates.count
+        else { return nil }
+
+        // 屏幕上那张还等人点的卡片归原来那次调用，一点都不能动（AE8）：它有挂起句柄，
+        // 用户点下去结果仍然交得回去。
+        //
+        // 但「已在等下一批」的那个会话没有句柄——这次调用本来就是它的下一批，被拒了
+        // 就该把它收起，否则留下的是一张再也交不出结果的卡片（AE7）。
+        if let session = sessions[request.sessionIdentifier],
+           session.pending == nil,
+           session.isAwaitingNextBatch {
+            dropSession(session.key)
+        }
+        return .cancelled(.invalidCacheKeys)
     }
 
     private func installFresh(_ request: BatchRequest) -> InstallResult {
