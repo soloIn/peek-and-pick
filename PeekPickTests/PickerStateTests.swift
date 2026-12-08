@@ -219,3 +219,85 @@ struct PickerStateTests {
         #expect(layout.page(steppingFrom: .tail, by: 1) == nil)
     }
 }
+
+// MARK: - 空态占用与清理
+
+/// 只给这一组用：不碰网络。
+private actor IdleFetcher: ImageFetching {
+    func fetch(_ url: URL, targetPixel: Int) async -> ImageFetchOutcome { .failed(.notFound) }
+}
+
+private func makeDiskCache() -> (DiskImageCache, URL) {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("peekpick-empty-state-tests", isDirectory: true)
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    return (DiskImageCache(directory: root), root)
+}
+
+@MainActor
+@Suite("空态占用与清理")
+struct CacheUsageTests {
+
+    @Test("三档尺寸：0 是 B、千级是 KB、兆级是 MB")
+    func sizesReadCorrectly() {
+        #expect(CacheUsageText.size(0) == "0 B")
+        #expect(CacheUsageText.size(512 * 1024) == "512 KB")
+        #expect(CacheUsageText.size(12 * 1024 * 1024) == "12 MB")
+        // 小数点后那一位要留住：整数化会把 12.5 读成 12。
+        #expect(CacheUsageText.size(Int(12.5 * 1024 * 1024)) == "12.5 MB")
+    }
+
+    @Test("占用行与朗读标签不是同一句")
+    func textAndLabelDiffer() {
+        let bytes = 12_845_056
+        #expect(CacheUsageText.usage(bytes: bytes).hasPrefix("缓存 "))
+        #expect(CacheUsageText.usage(bytes: bytes).contains("/"))
+        // 斜杠不能照念：「M B 斜杠」听不出哪个是已用、哪个是上限。
+        #expect(!CacheUsageText.accessibilityLabel(bytes: bytes).contains("/"))
+        #expect(CacheUsageText.accessibilityLabel(bytes: bytes).contains("已用"))
+    }
+
+    @Test("上限与磁盘预算同一个数，不另写一处")
+    func limitMatchesBudget() {
+        #expect(CacheUsageText.limit == DiskCacheBudget.standardBytes)
+        #expect(CacheUsageText.usage(bytes: 0).contains("500 MB"))
+        #expect(CacheUsageText.usage(bytes: 0).hasPrefix("缓存 0 B"))
+    }
+
+    @Test("没注入磁盘层时报「不可用」，而不是 0")
+    func missingDiskIsUnavailable() async {
+        let loader = ImageLoader(fetcher: IdleFetcher(), thumbnails: nil)
+        // 首帧先是不确定：先报 0 会让人以为缓存是空的，而其实还没读。
+        #expect(loader.diskUsage == .loading)
+        await loader.refreshDiskUsage()
+        #expect(loader.diskUsage == .unavailable)
+    }
+
+    @Test("占用读得到、清得掉，且不动内存缓存与卡片状态")
+    func clearingLeavesBitmapStateAlone() async {
+        let (disk, root) = makeDiskCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+        await disk.put(
+            bytes: Data(repeating: 1, count: 400),
+            kind: .image,
+            mime: "image/jpeg",
+            targetPixel: 1024,
+            for: "photo-1"
+        )
+
+        let loader = ImageLoader(fetcher: IdleFetcher(), thumbnails: nil, disk: disk)
+        await loader.refreshDiskUsage()
+        guard case .available(let before) = loader.diskUsage else {
+            Issue.record("应当读到占用，实际是 \(loader.diskUsage)")
+            return
+        }
+        #expect(before > 0)
+
+        await loader.clearDiskCache()
+
+        #expect(loader.diskUsage == .available(bytes: 0))
+        #expect(await disk.entry(for: "photo-1", targetPixel: 1024) == nil)
+        #expect(loader.states.isEmpty, "清理只作用于磁盘层，卡片状态一点都不该动（R18）")
+        #expect(!loader.isClearingCache, "清完要把「正在清理…」放掉")
+    }
+}

@@ -8,6 +8,8 @@ struct RootView: View {
 
     @ObservedObject var store: SessionStore
     @StateObject private var images: ImageLoader
+    /// 回到前台要把占用重扫一遍：系统可能在后台把 Caches 清掉了。
+    @Environment(\.scenePhase) private var scenePhase
 
     /// 自己造的加载器用自动闭包延迟构造：写成默认实参 `images: ImageLoader = ImageLoader()`
     /// 会在每次 `RootView` 重新初始化时先造一整套（缓存、URLSession、缩略图生成器）再丢掉，
@@ -26,6 +28,14 @@ struct RootView: View {
         _images = StateObject(wrappedValue: images)
     }
 
+    /// 清理动作。**只在屏幕上真的没有会话时给出**：退场那 230ms 里 `presented` 仍然有效
+    /// （视图还在飞），这时按钮留着不跳布局，但点不动（KTD7）。
+    private var clearCacheAction: (@MainActor () -> Void)? {
+        guard store.presented == nil else { return nil }
+        let images = self.images
+        return { Task { await images.clearDiskCache() } }
+    }
+
     var body: some View {
         // 空态是**底片**，不是「没有选择器时才有」的替代品。
         //
@@ -42,7 +52,10 @@ struct RootView: View {
             if showsIdle {
                 EmptyStateView(
                     settledNote: store.settledNote,
-                    onOpenShortcuts: ShortcutsApp.open
+                    onOpenShortcuts: ShortcutsApp.open,
+                    cacheUsage: images.diskUsage,
+                    isClearingCache: images.isClearingCache,
+                    onClearCache: clearCacheAction
                 )
                 .transition(.opacity)
                 // 收尾期选择器还在，它才是当前该被读的那一层；底片只负责画面。
@@ -59,6 +72,20 @@ struct RootView: View {
             }
         }
         .animation(.easeIn(duration: 0.18), value: showsIdle)
+        .onAppear {
+            // 冷启动直接打开 App 就是空态：这一段先把占用读出来。
+            Task { [images] in await images.refreshDiskUsage() }
+        }
+        .onChange(of: store.presented == nil) { _, isEmpty in
+            // 一轮收口、屏幕回到空态：重新枚举一次目录，别让数字停在上一轮。
+            guard isEmpty else { return }
+            Task { [images] in await images.refreshDiskUsage() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // 从后台回来：系统可能已经把 Caches 清掉了，占用要跟目录对齐。
+            guard phase == .active else { return }
+            Task { [images] in await images.refreshDiskUsage() }
+        }
         .onChange(of: store.sessionGeneration) { _, _ in
             // 只在「真的换了一轮」时丢位图。监听 sessionKey 会把续加载也算成换轮
             // （它会经过 A -> nil -> A），于是用户滑到末尾自动加载回来时整屏重下。

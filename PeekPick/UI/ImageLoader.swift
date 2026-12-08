@@ -452,6 +452,16 @@ final class URLSessionImageFetcher: ImageFetching {
 @MainActor
 final class ImageLoader: ObservableObject {
 
+    /// 磁盘占用的三态。
+    ///
+    /// 不能用一个 `Int?`：冷启动首帧、读盘失败、测试里没注入磁盘层，三种情况都是 nil，
+    /// 但含义完全不同——一个该先不显示，一个该说「缓存不可用」，一个该什么都不做。
+    enum DiskUsageState: Equatable {
+        case loading
+        case available(bytes: Int)
+        case unavailable
+    }
+
     enum State: Equatable {
         case idle
         case loading
@@ -480,6 +490,12 @@ final class ImageLoader: ObservableObject {
 
     /// 每张卡片的加载状态，键是候选项在会话内的序号。
     @Published private(set) var states: [Int: State] = [:]
+
+    /// 磁盘占用。只有空态读它。
+    @Published private(set) var diskUsage: DiskUsageState = .loading
+
+    /// 正在清空磁盘层：这段时间按钮禁用，并改口说「正在清理…」。
+    @Published private(set) var isClearingCache = false
 
     /// 目标像素，由视图按实际显示尺寸算好传进来。核心不读屏幕尺寸。
     var targetPixel: Int = 1024
@@ -605,6 +621,37 @@ final class ImageLoader: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             self.prefetch(around: index, candidates: candidates)
         }
+    }
+
+    // MARK: 磁盘占用
+
+    /// 重新读一次磁盘占用。空态出现与 App 回到前台时各调一次。
+    ///
+    /// 走 `rescan()` 而不是读缓存账：系统可能在后台把 Caches 清掉，那一部分只有重新枚举
+    /// 目录才看得见。没注入磁盘层（测试、或缓存被关掉）就报「不可用」。
+    func refreshDiskUsage() async {
+        guard let disk = self.disk else {
+            diskUsage = .unavailable
+            return
+        }
+        if let bytes = await disk.rescan() {
+            diskUsage = .available(bytes: bytes)
+        } else {
+            // 目录读不了：这不是「占用是 0」，两件事要分开说。
+            diskUsage = .unavailable
+        }
+    }
+
+    /// 清空磁盘层。内存缓存与 `states` 一概不动——用户关心的是下一次唤醒有没有图，
+    /// 而不是这一轮的卡片要不要重画（R18）。
+    func clearDiskCache() async {
+        guard let disk = self.disk, !isClearingCache else { return }
+        isClearingCache = true
+        await disk.clear()
+        isClearingCache = false
+        // 清完再扫一遍，而不是直接把账写成 0：清理期间可能有迟到的写入已经落盘，
+        // 那个数字要按实际的显示，不能替用户抹平。
+        await refreshDiskUsage()
     }
 
     /// 会话收口：状态与在飞任务全部作废。
