@@ -273,9 +273,9 @@ final class SessionStore: ObservableObject {
             // intent 任务被取消（用户停掉快捷指令、系统掐断）：走同一条收口函数，
             // 否则句柄留在表里，点下去已经没人接收。
             //
-            // 这条日志要和 `scene background` 分开看：两者都会收口成 systemCancelled，
-            // 但一个是我们自己的 scenePhase 策略，另一个是系统收走了这条 Intent 的
-            // 执行权——只有后者才意味着「一个调用活不了那么久」。
+            // 这条日志要和 `scene background` 分开看：那条是用户自己离开，收口成
+            // 「用户取消」；这里才是系统收走了这条 Intent 的执行权——只有后者才意味着
+            // 「一个调用活不了那么久」，也才该报「被系统中断」。
             Task { @MainActor [weak self] in
                 PickerLog.logger(.session).notice(
                     "wait cancelled by task cancellation id=\(PickerLog.shortID(pending.sessionKey), privacy: .public)"
@@ -380,7 +380,13 @@ final class SessionStore: ObservableObject {
             dropSession(key)
             return
         }
-        settleCurrent(reason: .systemCancelled)
+        // 转后台就是用户主动离开：上滑、或点左上角返回，系统给我们的都只是这一个信号
+        // （R9 撤掉取消按钮之后，这是唯一的「取消」入口）。所以按「用户取消」收口。
+        //
+        // `.systemCancelled` 只留给 intent 任务被系统收走那一路（`waitForSelection` 的
+        // onCancel）：那才是「一个调用活不了那么久」。两条路混用同一个原因，调用方就分不出
+        // 「用户走开了」和「系统掐断了」——前者该停、后者才值得重试。
+        settleCurrent(reason: .userCancelled)
     }
 
     /// 上前台。**这才是「前台无交互」计时的起点**（KTD11）：安装发生在

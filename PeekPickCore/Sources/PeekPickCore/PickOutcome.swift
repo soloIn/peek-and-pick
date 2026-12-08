@@ -46,11 +46,11 @@ public struct PickedSelection: Sendable, Equatable {
 /// 取消原因是与快捷指令之间的公开契约，必须封闭且完整（KTD11）。
 /// 「无呈现方」在 iOS 上不会产生，保留只为维持返回结构一致。
 public enum PickCancelReason: String, Sendable, CaseIterable, Equatable {
-    /// 用户按了取消。
+    /// 用户主动离开：上滑、或点左上角返回。转后台即按此收口（R9、KTD11）。
     case userCancelled
     /// 被一个新会话抢占。
     case superseded
-    /// intent 任务被取消（用户停掉快捷指令、系统掐断）。
+    /// intent 任务被取消（用户停掉快捷指令、系统掐断）——系统收走了这条调用，不是用户的选择。
     case systemCancelled
     /// 前台无交互计时到期。
     case timedOut

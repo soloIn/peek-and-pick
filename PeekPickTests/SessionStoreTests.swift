@@ -229,7 +229,9 @@ struct SessionStoreTests {
         let waiting = Task { await store.waitForSelection(token: token) }
         store.applicationDidEnterBackground()
         let outcome = await waiting.value
-        #expect(outcome == .cancelled(.systemCancelled))
+        // 转后台是用户主动离开（R9 撤掉取消按钮后这是唯一的取消入口），报「用户取消」。
+        // 「被系统中断」只属于 intent 任务被系统收走那一路，见 `taskCancellationSettles`。
+        #expect(outcome == .cancelled(.userCancelled))
         #expect(store.presented == nil)
     }
 
