@@ -150,11 +150,20 @@ private let sampleURL = URL(string: "https://example.com/a.jpg")!
 private func makePipeline(
     fetcher: any ImageFetching,
     clock: any BackoffClock = RecordingClock(),
-    costLimit: Int = 64 * 1024 * 1024
+    costLimit: Int = 64 * 1024 * 1024,
+    disk: DiskImageCache? = nil
 ) -> (ImagePipeline, ImageCache) {
     let cache = ImageCache(costLimit: costLimit, countLimit: 8)
-    let pipeline = ImagePipeline(fetcher: fetcher, cache: cache, clock: clock)
+    let pipeline = ImagePipeline(fetcher: fetcher, cache: cache, clock: clock, disk: disk)
     return (pipeline, cache)
+}
+
+/// 每次给一个自己的临时目录，测试之间不共享条目（也就不用互相清理）。
+private func makeDiskCache(budget: Int = DiskCacheBudget.standardBytes) -> (DiskImageCache, URL) {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("peekpick-pipeline-disk", isDirectory: true)
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    return (DiskImageCache(directory: root, budget: budget), root)
 }
 
 // MARK: - 造图
@@ -640,6 +649,148 @@ struct ImagePipelineTests {
 
         let requests = await fetcher.requestCount
         #expect(requests == 0)
+    }
+
+    // MARK: 磁盘层接进来的那一段
+
+    @Test("预置磁盘条目后取图：不联网，尺寸与预置时一致，并晋升内存")
+    func diskHitSkipsNetwork() async {
+        let (disk, root) = makeDiskCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = makeDecodedImage(width: 300, height: 220)
+        let encoded = try! #require(ImageEncoder.encode(source))
+        await disk.put(
+            bytes: encoded.bytes,
+            kind: .image,
+            mime: encoded.mime,
+            targetPixel: 300,
+            for: "content-1"
+        )
+
+        let fetcher = ScriptedFetcher([.failed(.notFound)])
+        let (pipeline, _) = makePipeline(fetcher: fetcher, disk: disk)
+
+        let outcome = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
+        #expect(outcome.asImage?.pixelWidth == 300)
+        #expect(await fetcher.requestCount == 0, "磁盘命中就不该发请求")
+        #expect(await pipeline.cachedImage(for: "content-1", targetPixel: 300) != nil, "命中之后要晋升内存")
+    }
+
+    @Test("网络取到之后落盘：清掉内存层再取，命中磁盘且请求数不增")
+    func networkResultLandsOnDisk() async {
+        let (disk, root) = makeDiskCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fetcher = ScriptedFetcher([.image(makeDecodedImage(width: 240, height: 240))])
+        let (pipeline, _) = makePipeline(fetcher: fetcher, disk: disk)
+
+        _ = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
+        #expect(await fetcher.requestCount == 1)
+
+        // 换轮：内存与在飞都清掉，磁盘不受影响。
+        await pipeline.clearCache()
+
+        let again = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
+        #expect(again.asImage?.pixelWidth == 240)
+        #expect(await fetcher.requestCount == 1, "第二次该从磁盘来")
+    }
+
+    @Test("取图还没回来就清缓存：结果仍然落盘，但不进内存")
+    func lateResultLandsOnDiskButNotInMemory() async {
+        let (disk, root) = makeDiskCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let image = makeDecodedImage(width: 200, height: 200)
+        let gate = FetchGate()
+        let fetcher = GatedFetcher(gate: gate, outcome: .image(image))
+        let (pipeline, _) = makePipeline(fetcher: fetcher, disk: disk)
+
+        let task = Task { await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300) }
+        await gate.waitUntilStarted()
+        await pipeline.clearCache()
+        await gate.release()
+
+        let outcome = await task.value
+        #expect(outcome.asImage != nil, "已经下完的图仍然交给这一次调用")
+        #expect(await pipeline.cachedImage(for: "content-1", targetPixel: 300) == nil, "迟到的位图不许穿进下一轮")
+        #expect(await disk.entry(for: "content-1", targetPixel: 300) != nil, "结果已经产生，就该留在磁盘上")
+    }
+
+    @Test("磁盘条目被截断：删掉它、回退网络，界面上不出半张图")
+    func truncatedDiskEntryFallsBackToNetwork() async throws {
+        let (disk, root) = makeDiskCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let image = makeDecodedImage(width: 300, height: 300)
+        let encoded = try #require(ImageEncoder.encode(image))
+        await disk.put(
+            bytes: encoded.bytes,
+            kind: .image,
+            mime: encoded.mime,
+            targetPixel: 300,
+            for: "content-1"
+        )
+
+        // 手工把条目文件切成半条，模拟写盘中断。
+        let directory = root.appendingPathComponent(DiskCacheFormat.directoryName, isDirectory: true)
+        let name = try #require(try FileManager.default.contentsOfDirectory(atPath: directory.path).first)
+        let file = directory.appendingPathComponent(name)
+        let full = try Data(contentsOf: file)
+        try full.prefix(full.count / 2).write(to: file)
+
+        let fetcher = ScriptedFetcher([.image(image)])
+        let (pipeline, _) = makePipeline(fetcher: fetcher, disk: disk)
+
+        let outcome = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
+        #expect(outcome.asImage?.pixelWidth == 300)
+        #expect(await fetcher.requestCount == 1, "坏条目要回退到网络")
+        // 坏的那条被扔掉了，但同一条路上来的新结果又把位置填了回来——这正是 F3 的第二段。
+        let repaired = await disk.entry(for: "content-1", targetPixel: 300)
+        #expect(repaired != nil, "重新取到的结果要落回磁盘")
+        #expect(repaired?.kind == .image)
+    }
+
+    @Test("非图片载荷命中磁盘：直接交回，不联网")
+    func payloadHitSkipsNetwork() async {
+        let (disk, root) = makeDiskCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = Data(repeating: 0x42, count: 500)
+        await disk.put(bytes: payload, kind: .payload, mime: "video/mp4", targetPixel: 300, for: "clip-1")
+
+        let fetcher = ScriptedFetcher([.failed(.notFound)])
+        let (pipeline, _) = makePipeline(fetcher: fetcher, disk: disk)
+
+        let outcome = await pipeline.image(for: sampleURL, identity: "clip-1", targetPixel: 300)
+        let nonImage = try! #require(outcome.asNonImage)
+        #expect(nonImage.payload == payload)
+        #expect(nonImage.mime == "video/mp4")
+        #expect(await fetcher.requestCount == 0)
+    }
+
+    @Test("非图片结果也落盘：换轮之后再取，整包载荷不再重下")
+    func nonImageResultLandsOnDisk() async {
+        let (disk, root) = makeDiskCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = Data(repeating: 0x07, count: 800)
+        let fetcher = ScriptedFetcher([.nonImage(payload: payload, mime: "video/mp4")])
+        let (pipeline, _) = makePipeline(fetcher: fetcher, disk: disk)
+
+        _ = await pipeline.image(for: sampleURL, identity: "clip-1", targetPixel: 300)
+        #expect(await fetcher.requestCount == 1)
+        await pipeline.clearCache()
+
+        let again = await pipeline.image(for: sampleURL, identity: "clip-1", targetPixel: 300)
+        #expect(again.asNonImage?.payload == payload)
+        #expect(await fetcher.requestCount == 1)
+    }
+
+    @Test("失败不落盘：断一次网不会在磁盘上留下几十秒的负缓存")
+    func failureIsNotStoredOnDisk() async {
+        let (disk, root) = makeDiskCache()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fetcher = ScriptedFetcher([.failed(.notFound)])
+        let (pipeline, _) = makePipeline(fetcher: fetcher, disk: disk)
+
+        let outcome = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
+        #expect(outcome.asFailure == .notFound)
+        #expect(await disk.entry(for: "content-1", targetPixel: 300) == nil)
     }
 }
 

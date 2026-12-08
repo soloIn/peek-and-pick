@@ -367,6 +367,7 @@ public actor ImagePipeline {
 
     private let fetcher: any ImageFetching
     private let cache: ImageCache
+    private let disk: DiskImageCache?
     private let policy: RetryPolicy
     private let clock: any BackoffClock
     private let urlPolicy: URLSafetyPolicy
@@ -384,10 +385,12 @@ public actor ImagePipeline {
         cache: ImageCache,
         policy: RetryPolicy = .standard,
         clock: any BackoffClock = LiveBackoffClock(),
-        urlPolicy: URLSafetyPolicy = .default
+        urlPolicy: URLSafetyPolicy = .default,
+        disk: DiskImageCache? = nil
     ) {
         self.fetcher = fetcher
         self.cache = cache
+        self.disk = disk
         self.policy = policy
         self.clock = clock
         self.urlPolicy = urlPolicy
@@ -413,6 +416,24 @@ public actor ImagePipeline {
 
         if let cached = await cache.image(forKey: key) {
             return .image(cached)
+        }
+
+        // 磁盘层：命中就不联网，也不改动它的位置——重写会把它排到队尾，等于白送一次宽限。
+        if let disk, let entry = await disk.entry(for: key.identity, targetPixel: key.targetPixel) {
+            switch entry.kind {
+            case .image:
+                if let decoded = ImageDownsampler.downsample(data: entry.bytes, maxPixel: key.targetPixel) {
+                    // 读盘是异步的，回来时可能已经换过一轮：写回内存要和网络结果走同一条守卫。
+                    if epoch == startEpoch {
+                        await cache.insert(decoded, forKey: key)
+                    }
+                    return .image(decoded)
+                }
+                // 结构完整但解不出来：当作没命中继续往下走。下一个成功的结果会覆盖这条，
+                // 所以不必在这里专门删它——反正它已经不可能再被当成图交出去。
+            case .payload:
+                return .nonImage(payload: entry.bytes, mime: entry.mime)
+            }
         }
 
         let slot: Slot
@@ -443,9 +464,45 @@ public actor ImagePipeline {
             await cache.insert(image, forKey: key)
         }
 
+        // 落盘：结果已经产生，哪怕这一刻已经换轮、已经没人再等，也留下——下一次唤醒正好用上。
+        // 反过来，传输被真的掐断时没有结果，本来也没东西可写。所以这一处**不看** `epoch`（R7）。
+        if let disk {
+            await Self.store(outcome, into: disk, for: key)
+        }
+
         // 先落缓存，再看取消。
         if Task.isCancelled { return .cancelled }
         return outcome
+    }
+
+    /// 把一次结局变成磁盘上的一条。图片先编码（编不出来就按未落盘处理），载荷原样写。
+    private static func store(
+        _ outcome: ImageFetchOutcome,
+        into disk: DiskImageCache,
+        for key: ImageCacheKey
+    ) async {
+        switch outcome {
+        case .image(let image):
+            guard let encoded = ImageEncoder.encode(image) else { return }
+            await disk.put(
+                bytes: encoded.bytes,
+                kind: .image,
+                mime: encoded.mime,
+                targetPixel: key.targetPixel,
+                for: key.identity
+            )
+        case .nonImage(let payload, let mime):
+            await disk.put(
+                bytes: payload,
+                kind: .payload,
+                mime: mime,
+                targetPixel: key.targetPixel,
+                for: key.identity
+            )
+        case .cancelled, .failed:
+            // 失败与取消不产生条目：负缓存会让一次偶发的断网留住几十秒。
+            break
+        }
     }
 
     /// 会话切换时的硬边界（KTD10）：缓存上限是软的，「这一轮的图不带进下一轮」是硬的。

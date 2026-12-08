@@ -12,9 +12,12 @@ struct RootView: View {
     /// 自己造的加载器用自动闭包延迟构造：写成默认实参 `images: ImageLoader = ImageLoader()`
     /// 会在每次 `RootView` 重新初始化时先造一整套（缓存、URLSession、缩略图生成器）再丢掉，
     /// 而 `StateObject` 只在首次出现时采用它。
+    ///
+    /// 磁盘层在这里装配：它是跨会话的那一层，所以既交给取图管线，也留给空态读占用与清理。
+    /// 构造本身不碰磁盘——目录的枚举推迟到第一次用到时（`DiskImageCache.loadIfNeeded`）。
     init(store: SessionStore = .shared) {
         self.store = store
-        _images = StateObject(wrappedValue: ImageLoader())
+        _images = StateObject(wrappedValue: ImageLoader(disk: DiskImageCache()))
     }
 
     /// 测试注入用：显式给一个加载器。

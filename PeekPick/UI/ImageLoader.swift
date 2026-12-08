@@ -487,6 +487,8 @@ final class ImageLoader: ObservableObject {
     private let pipeline: ImagePipeline
     private let prefetchPolicy: PrefetchPolicy
     private let thumbnails: (any ThumbnailGenerating)?
+    /// 跨会话磁盘层。占用与清理读的就是这一个实例，不许另建一个（KTD7）。
+    private let disk: DiskImageCache?
     private var generations: [Int: Int] = [:]
     private var tasks: [Int: Task<Void, Never>] = [:]
     /// 一旦确认不是图片就一直记着。缩略图出来后状态会变成 `.image`，
@@ -519,12 +521,14 @@ final class ImageLoader: ObservableObject {
         budget: ImageCacheBudget = .standard,
         prefetchPolicy: PrefetchPolicy = .standard,
         retryPolicy: RetryPolicy = .standard,
-        thumbnails: (any ThumbnailGenerating)? = ThumbnailGenerator(provider: QLThumbnailProvider())
+        thumbnails: (any ThumbnailGenerating)? = ThumbnailGenerator(provider: QLThumbnailProvider()),
+        disk: DiskImageCache? = nil
     ) {
         let cache = ImageCache(budget: budget)
-        self.pipeline = ImagePipeline(fetcher: fetcher, cache: cache, policy: retryPolicy)
+        self.pipeline = ImagePipeline(fetcher: fetcher, cache: cache, policy: retryPolicy, disk: disk)
         self.prefetchPolicy = prefetchPolicy
         self.thumbnails = thumbnails
+        self.disk = disk
         self.bitmapBudget = budget.costLimit
     }
 
