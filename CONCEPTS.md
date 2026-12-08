@@ -10,6 +10,12 @@ A caller-supplied string that the picker presents as a single selectable choice.
 
 A Candidate Item is either a remote content URL or plain text; its form is decided by the content itself, never by a declared type. A local file path supplied as a Candidate Item is displayed as text and is never read.
 
+### 缓存标识
+调用方随每个候选项给出的内容身份，只用于判定本地缓存是否命中，绝不随结果回传。
+*Avoid: 透传标识、选中项标识*
+
+同一个缓存标识永远指向同一份内容；内容变了就换标识，所以命中即代表内容相同，不需要再校验。它与随结果回传的透传标识是两件事：前者决定本地要不要重新下载，后者决定调用方拿回哪个 id；两者混用时界面上看不出任何异常。
+
 ### Confirm State
 The single screen a user lands on after choosing a Candidate Item, before the result returns to the calling workflow.
 *Avoid: Confirmation Dialog, Review Step*
