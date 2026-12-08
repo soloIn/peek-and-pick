@@ -322,7 +322,13 @@ public actor ImagePipeline {
 
     private struct Slot {
         let task: Task<ImageFetchOutcome, Never>
-        let generation: Int
+        /// 这一个 slot 的身份。后来者顶替时新建一个，于是「只清自己那一个」的两处守卫
+        /// 有了真正可比的凭据。
+        ///
+        /// 这里原本是一个 `generations` 计数器，但它和 `inFlight` 永远成对写入、成对清除，
+        /// 所以建 slot 时读到的必然是 0，值恒为 1——两处守卫退化成「表里还有没有这个键」，
+        /// 而它们注释里承诺的「别误伤后来者」从未生效。
+        let token: UUID
     }
 
     private let fetcher: any ImageFetching
@@ -332,7 +338,6 @@ public actor ImagePipeline {
     private let urlPolicy: URLSafetyPolicy
 
     private var inFlight: [ImageCacheKey: Slot] = [:]
-    private var generations: [ImageCacheKey: Int] = [:]
     /// 每个键当前的等待方。最后一个走了才真的掐传输——同一张图有两处要时，
     /// 一处划走不该把另一处正在看的下载也停掉。
     private var waiters: [ImageCacheKey: Set<UUID>] = [:]
@@ -378,8 +383,6 @@ public actor ImagePipeline {
         if let existing = inFlight[key] {
             slot = existing
         } else {
-            let generation = (generations[key] ?? 0) + 1
-            generations[key] = generation
             let task = Task<ImageFetchOutcome, Never> { [fetcher, policy, clock] in
                 await Self.fetchWithRetry(
                     url: key.url,
@@ -389,16 +392,15 @@ public actor ImagePipeline {
                     clock: clock
                 )
             }
-            slot = Slot(task: task, generation: generation)
+            slot = Slot(task: task, token: UUID())
             inFlight[key] = slot
         }
 
         let outcome = await waitFor(slot: slot, key: key)
 
-        // 只清掉自己那一代，别把后来者新建的请求从表里抹掉（两处并发时后收尾的那一方会撞上）。
-        if inFlight[key]?.generation == slot.generation {
+        // 只清掉自己那一个 slot，别把后来者新建的请求从表里抹掉（两处并发时后收尾的那一方会撞上）。
+        if inFlight[key]?.token == slot.token {
             inFlight[key] = nil
-            generations[key] = nil
         }
 
         if let image = outcome.asImage, epoch == startEpoch {
@@ -416,7 +418,6 @@ public actor ImagePipeline {
         epoch &+= 1
         for slot in inFlight.values { slot.task.cancel() }
         inFlight.removeAll()
-        generations.removeAll()
         waiters.removeAll()
         await cache.removeAll()
     }
@@ -428,29 +429,30 @@ public actor ImagePipeline {
     /// 新进入视野的那张就排在它们后面，表现为几十秒的骨架屏。
     private func waitFor(slot: Slot, key: ImageCacheKey) async -> ImageFetchOutcome {
         let token = UUID()
+        // 先取出来：`onCancel` 是 `@Sendable`，捕获一个值比捕获整个 slot 更干净。
+        let slotToken = slot.token
         waiters[key, default: []].insert(token)
 
         let outcome = await withTaskCancellationHandler {
             await slot.task.value
         } onCancel: {
             // onCancel 既不是 async 也碰不到 actor 状态，只能甩回队列里撤销登记。
-            Task { await self.releaseWaiter(token, key: key, generation: slot.generation) }
+            Task { await self.releaseWaiter(token, key: key, slotToken: slotToken) }
         }
         // 正常路径也撤销一次；与上面那次重复调用是幂等的（同一个 token 从集合里删两次）。
-        releaseWaiter(token, key: key, generation: slot.generation)
+        releaseWaiter(token, key: key, slotToken: slotToken)
         return outcome
     }
 
     /// 最后一个等待方离开时把在飞的传输掐掉。
-    private func releaseWaiter(_ token: UUID, key: ImageCacheKey, generation: Int) {
+    private func releaseWaiter(_ token: UUID, key: ImageCacheKey, slotToken: UUID) {
         guard var tokens = waiters[key], tokens.remove(token) != nil else { return }
         if tokens.isEmpty {
             waiters[key] = nil
-            // 只掐自己那一代：中途有新请求顶替时，取消不该误伤后来者。
-            if inFlight[key]?.generation == generation {
+            // 只掐自己那一个 slot：中途有新请求顶替时，取消不该误伤后来者。
+            if inFlight[key]?.token == slotToken {
                 inFlight[key]?.task.cancel()
                 inFlight[key] = nil
-                generations[key] = nil
             }
         } else {
             waiters[key] = tokens
