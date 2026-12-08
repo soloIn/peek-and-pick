@@ -427,3 +427,56 @@ struct ImageLoaderTests {
         #expect(count == 2, "上一轮的位图不该被下一轮直接命中")
     }
 }
+
+/// 续加载的触发点：不在「用户滑到尾部卡片」，而在「前方凑不满预取窗口」。
+///
+/// 这一条比它看起来重要——判定写松了会变成每停一下就发一次前台往返，
+/// 写紧了就退回到「等滑到尾卡才发」，那几秒空白又回来了。
+@MainActor
+@Suite("预取窗口是否够用")
+struct PrefetchWindowTests {
+
+    private func loader() -> ImageLoader {
+        ImageLoader(fetcher: ScriptedFetcher([.image(makeImage(40, 40))]), thumbnails: nil)
+    }
+
+    @Test("五张、前方三张：从倒数第三张起才算短缺")
+    func shortOnlyNearTail() {
+        let candidates = makeCandidates(imageItems)   // 5 张，ahead 默认 3
+        let loader = loader()
+
+        // 0 与 1：前方还有 3 张以上可铺，不该提前发请求。
+        #expect(!loader.isPrefetchWindowShort(at: 0, candidates: candidates))
+        #expect(!loader.isPrefetchWindowShort(at: 1, candidates: candidates))
+        // 2、3、4：凑不满三张了。
+        #expect(loader.isPrefetchWindowShort(at: 2, candidates: candidates))
+        #expect(loader.isPrefetchWindowShort(at: 3, candidates: candidates))
+        #expect(loader.isPrefetchWindowShort(at: 4, candidates: candidates))
+    }
+
+    @Test("文本候选占位但不产出图，因此在窗口里等于没铺上")
+    func textCandidatesCountAsMissing() {
+        // 焦点 0 前方是「文本、图、图」：只看下标够了三张，能铺的只有两张。
+        let candidates = makeCandidates([
+            "https://example.com/0.jpg",
+            "这一项是文本",
+            "https://example.com/2.jpg",
+            "https://example.com/3.jpg",
+        ])
+        let loader = loader()
+        #expect(loader.isPrefetchWindowShort(at: 0, candidates: candidates))
+
+        // 同样是四张，但前方三张都是图：够用，不该触发续加载。
+        let allImages = makeCandidates((0..<4).map { "https://example.com/\($0).jpg" })
+        #expect(!loader.isPrefetchWindowShort(at: 0, candidates: allImages))
+    }
+
+    @Test("空列表与越界下标不崩，也不谎报短缺")
+    func degenerateInputs() {
+        let loader = loader()
+        #expect(!loader.isPrefetchWindowShort(at: 0, candidates: []))
+        // 越界由 policy 夹回去，不该因为下标错就认为「该续加载」。
+        let candidates = makeCandidates(imageItems)
+        #expect(!loader.isPrefetchWindowShort(at: 99, candidates: candidates))
+    }
+}

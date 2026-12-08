@@ -584,6 +584,25 @@ final class ImageLoader: ObservableObject {
         }
     }
 
+    /// 预取窗口铺不满了：按 `ahead` 算，前方已经凑不出足够多「还能提前下的」。
+    ///
+    /// 续加载就挂在这上面，而不是挂在「用户滑到了尾部那张卡片」上。两者差着好几张，
+    /// 而差出来的这几张正是用户感到空白的位置——等他站到尾卡再发请求，那几秒躲不掉。
+    ///
+    /// 判定用「能凑出几张」而不是「还剩几个下标」：文本候选与已知非图片本来就不进预取，
+    /// 它们在窗口里占位却不产出图，等于前方提前量真的少了一张。
+    func isPrefetchWindowShort(at index: Int, candidates: [PreviewCandidate]) -> Bool {
+        guard prefetchPolicy.ahead > 0 else { return false }
+        // 下标不在表内说明调用方给的焦点是坏的：这时候发请求只会白花一次前台往返。
+        guard candidates.indices.contains(index) else { return false }
+        let targets = prefetchPolicy.prefetchIndices(
+            focus: index,
+            candidates: candidates,
+            knownNonImage: knownNonImageIndices
+        )
+        return targets.count < prefetchPolicy.ahead
+    }
+
     /// 焦点换了：先把连接让给这一张，再把前方铺开，最后按字节收掉远处的位图。
     ///
     /// 顺序是这一版的核心，三步各自解决一件事：

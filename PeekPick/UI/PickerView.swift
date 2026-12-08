@@ -29,6 +29,9 @@ struct PickerView: View {
     @State private var confirmedIndex: Int?
     /// 停在尾部状态卡上时的一次性续加载。落定后稍等一下再走，快速划过去不该触发。
     @State private var autoMoreTask: Task<Void, Never>?
+    /// 上一次焦点落在哪张候选上。只看「前方够不够铺」会在首帧就误判成要往下翻，
+    /// 所以提前续加载还要一个方向证据：焦点在向后走。
+    @State private var lastFocusIndex: Int?
     /// 退场进行到哪一拍了。分两拍是这一下好不好看的关键，见 `playExit()`。
     @State private var exitPhase: ExitPhase = .idle
     /// 屏幕下沿的安全区高度，交给卡片里的信息条去躲 Home 指示条。
@@ -157,10 +160,21 @@ struct PickerView: View {
         }
         // 新一批到了就滑到它的第一张。这一跳以前是「视图被拆掉再重建」顺手完成的——
         // 那时每一轮续加载都要先闪一下空态。现在视图留着，这一步得自己走。
+        //
+        // 但提前续加载成功时 `focusedIndex` 没被动过（用户不在尾卡上），初始页仍是原来那张，
+        // `currentPage` 不变 → `focus` 不会触发 → 新到的几张没人取。所以那一支要在这里补预取：
+        // 用户还看着原卡，右边那几张已经开始下了。
         .onChange(of: presented.loadedCount) { oldValue, newValue in
             guard newValue > oldValue else { return }
+            let target = layout.initialPage
+            if target == currentPage {
+                if case .candidate(let index) = target {
+                    images.prefetch(around: index, candidates: presented.candidates)
+                }
+                return
+            }
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) {
-                currentPage = layout.initialPage
+                currentPage = target
             }
         }
         // 容器级的「上一张 / 下一张」：KTD7 放弃 `TabView` 之后必须自补的三件之一。
@@ -211,6 +225,9 @@ struct PickerView: View {
     ///
     /// 连点两次天然只算一次：第一次 `pick` 就把挂起句柄恢复掉，第二次找不到可恢复的句柄。
     private func handleTap(index: Int) {
+        // 他在点，就不是想继续往下走：排着的续加载要撤掉，否则几百毫秒后
+        // 一次前台往返会在他手底下把会话改成「等下一批」，那张卡随即变成点不动。
+        cancelAutoMore()
         if confirmedIndex == index {
             store.pick(candidateIndex: index)
             return
@@ -230,12 +247,24 @@ struct PickerView: View {
             // 滑到别的卡就等于放弃刚才那次的确认。
             if confirmedIndex != index { confirmedIndex = nil }
             cancelAutoMore()
+            // 续加载要「用户正在往后走」，不能只看「前方够不够铺」。三张一批的批次在首帧
+            // 就凑不满预取窗口，光看短缺会把刚进屏当成要往下翻，450ms 后就把卡片锁成不可点。
+            let movedForward = lastFocusIndex.map { index > $0 } ?? false
+            lastFocusIndex = index
             store.updateFocus(candidateIndex: index, isOnTailCard: false)
             // 取、预取、修剪是一个动作，交给加载器一次做完：顺序（先预取后修剪）和窗口
             // 只该有一处定义，散在视图里就会出现「刚预取好又被视图的生命周期取消掉」。
             images.focus(index: index, candidates: presented.candidates)
+            // 续加载的触发点是「往后走、而前方已经凑不满预取窗口」，不是「用户滑到了尾部那张
+            // 卡片」。后者要再多滑好几张，而调用方那次往返（前台交接 + 取数据）正是这几张的时间。
+            if movedForward,
+               layout.tailKind == .more,
+               images.isPrefetchWindowShort(at: index, candidates: presented.candidates) {
+                scheduleAutoMore()
+            }
         case .tail:
             confirmedIndex = nil
+            lastFocusIndex = nil
             store.updateFocus(candidateIndex: nil, isOnTailCard: true)
             images.trim(around: presented.candidates.count - 1)
             scheduleAutoMore()
@@ -247,6 +276,9 @@ struct PickerView: View {
     /// 延迟是必要的：分页落定与「用户真的想往下走」不是一回事，快速划过末尾
     /// 不该换回一次前台往返（那是整个流程里最贵的一步）。
     ///
+    /// 触发点有两个，同一个静默窗口：**站在尾部卡片上**，或**停在「前方铺不满预取窗口」
+    /// 的位置**。后者提前好几张就把请求发出去，等用户真的滑到尾卡时新批次已经在了。
+    ///
     /// 「已经在等下一批」时不再排：那一态没有挂起句柄，再请求一次只会立刻返回 false，
     /// 而重复排队的真正后果是——用户滑回尾部会看到计时器一轮轮重来，列表却纹丝不动。
     private func scheduleAutoMore() {
@@ -255,6 +287,13 @@ struct PickerView: View {
         autoMoreTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(450))
             guard !Task.isCancelled else { return }
+            // 这 450ms 里用户可能又滑回前面去了：窗口一旦不再短缺就别发，
+            // 否则就是把一次前台往返花在他已经离开的位置上。
+            if let page = currentPage, case .candidate(let index) = page {
+                guard images.isPrefetchWindowShort(at: index, candidates: presented.candidates) else {
+                    return
+                }
+            }
             store.requestMoreFromTail()
         }
     }
@@ -324,7 +363,7 @@ struct TailCardView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .glassEffect(.regular, in: ConcentricRectangle())
+        .glassEffect(.regular, in: CardShape.shared)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(kind == .more ? "正在加载下一批" : "已无更多")
     }

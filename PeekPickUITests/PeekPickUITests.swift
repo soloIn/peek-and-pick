@@ -136,10 +136,70 @@ final class PeekPickUITests: XCTestCase {
         XCTAssertFalse(app.scrollViews["候选项"].exists, "终态之后选择器不该还在")
     }
 
+    /// 续加载不该等用户滑到尾部那张卡片：向前铺不满预取窗口，请求就该发出去了。
+    ///
+    /// 证据落在**用户一步都没到尾部卡**这件事上：停在第二张时，卡片标签里的总数自己从 3 变 5。
+    /// 种子按需喂——只有会话真的交回「需要下一批」，它才补上第 4、5 张，所以这条能区分
+    /// 「提前发」与「拖到尾卡才发」，而时间驱动的那种种子区分不了。
     @MainActor
-    private func launchSeeded(resume: Bool = false) -> XCUIApplication {
+    func testLeavingNoRoomAheadRequestsNextBatchEarly() {
+        let app = launchSeeded(onDemand: true)
+        let pager = app.scrollViews["候选项"]
+        XCTAssertTrue(pager.waitForExistence(timeout: 10))
+
+        // 慢滑：分页容器上快速 swipe 偶尔落不到页上，而这条用例要的正是「停在第二张」。
+        pager.swipeLeft(velocity: .slow)
+
+        XCTAssertTrue(
+            app.buttons.matching(NSPredicate(format: "label CONTAINS '共 5 项'")).firstMatch
+                .waitForExistence(timeout: 20),
+            "停在第二张就该续加载，而不是等他滑到尾部卡片；当前标签=\(app.buttons.allElementsBoundByIndex.map(\.label))"
+        )
+        // 提前到的那一批不该把人弹走：`resume` 只在用户站在尾卡时才挪位置。
+        XCTAssertTrue(
+            app.buttons.matching(NSPredicate(format: "label BEGINSWITH '第二张'")).firstMatch.exists,
+            "提前续加载不该跳页"
+        )
+        XCTAssertTrue(
+            app.buttons.matching(NSPredicate(format: "label CONTAINS '第 2 项，共 5 项'")).firstMatch.exists,
+            "用户应当还停在第二张，只是总数变了"
+        )
+    }
+
+    /// 反过来钉住另一头：**刚进屏不该替他决定要下一批**。
+    ///
+    /// 三张一批时，首帧前方就已经凑不满预取窗口——只看「短缺」会在 450ms 后把会话改成
+    /// 「等下一批」，那几张卡随即变成点不动。所以提前续加载还要一个方向证据：焦点在往后走。
+    @MainActor
+    func testFirstFrameDoesNotRequestNextBatch() {
+        let app = launchSeeded(onDemand: true)
+        let pager = app.scrollViews["候选项"]
+        XCTAssertTrue(pager.waitForExistence(timeout: 10))
+
+        // 给那条 450ms 的计时器足够时间：它要是排上了，这会儿已经开口要过下一批了。
+        Thread.sleep(forTimeInterval: 3)
+        XCTAssertFalse(
+            app.buttons.matching(NSPredicate(format: "label CONTAINS '共 5 项'")).firstMatch.exists,
+            "首帧不该续加载"
+        )
+
+        let first = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '第一张'")).firstMatch
+        XCTAssertTrue(first.exists)
+        first.tap()
+        XCTAssertTrue(
+            app.buttons.matching(NSPredicate(format: "label CONTAINS '已选中'")).firstMatch
+                .waitForExistence(timeout: 5),
+            "首帧也不该把卡片锁成点不动"
+        )
+    }
+
+    @MainActor
+    private func launchSeeded(resume: Bool = false, onDemand: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = resume ? ["-uiTestSeed", "-uiTestSeedResume"] : ["-uiTestSeed"]
+        var arguments = ["-uiTestSeed"]
+        if resume { arguments.append("-uiTestSeedResume") }
+        if onDemand { arguments.append("-uiTestSeedOnDemand") }
+        app.launchArguments = arguments
         app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20))
         return app

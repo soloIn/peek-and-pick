@@ -61,29 +61,56 @@ struct PeekPickApp: App {
                 title: "测试"
             )
         )
+        // 按需喂下一批：只有会话真的交回了「需要下一批」才给。
+        //
+        // 这条与下面那条的区别就是「谁先开口」。时间驱动的那条怎么都能过——续加载是提前发的
+        // 还是拖到尾部卡片才发的，它看不出来；按需这条把差别摆到界面上：用户停在倒数第几张时，
+        // 卡片标签里的总数会不会自己从 3 变 5。
+        if arguments.contains("-uiTestSeedOnDemand") {
+            Task { @MainActor in
+                // 有界等待：没被要过就退出，不留一个永不结束的轮询在后台。
+                var asked = false
+                for _ in 0..<300 {
+                    if SessionStore.shared.presented?.isAwaitingNextBatch == true {
+                        asked = true
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                guard asked else { return }
+                installNextTextBatch()
+            }
+            return
+        }
         guard arguments.contains("-uiTestSeedResume") else { return }
         // 假装调用方取回了下一批：这一跳以前是「视图被拆掉重建」顺手完成的，
         // 现在视图留着，得靠 `PickerView` 自己滑过去——正是最需要黑盒钉住的一处。
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(3))
-            guard let key = SessionStore.shared.presented?.sessionKey else { return }
-            let moreTexts = ["第四张", "第五张"]
-            let more = CandidateBatch.build(
-                rawItems: moreTexts,
-                titles: moreTexts,
-                cacheIdentities: moreTexts,
-                startingOrdinal: 4
-            )
-            _ = SessionStore.shared.install(
-                SessionStore.BatchRequest(
-                    candidates: more,
-                    cacheKeys: moreTexts,
-                    sessionIdentifier: key,
-                    hasMore: false,
-                    title: "测试"
-                )
-            )
+            installNextTextBatch()
         }
+    }
+
+    /// 给当前会话补上第 4、5 张。两处种子共用。
+    @MainActor
+    private func installNextTextBatch() {
+        guard let key = SessionStore.shared.presented?.sessionKey else { return }
+        let moreTexts = ["第四张", "第五张"]
+        let more = CandidateBatch.build(
+            rawItems: moreTexts,
+            titles: moreTexts,
+            cacheIdentities: moreTexts,
+            startingOrdinal: 4
+        )
+        _ = SessionStore.shared.install(
+            SessionStore.BatchRequest(
+                candidates: more,
+                cacheKeys: moreTexts,
+                sessionIdentifier: key,
+                hasMore: false,
+                title: "测试"
+            )
+        )
     }
     #endif
 
