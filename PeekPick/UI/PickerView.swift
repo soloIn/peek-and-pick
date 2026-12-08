@@ -6,9 +6,17 @@ import PeekPickCore
 /// 分页用 `ScrollView` + `.scrollTargetBehavior(.paging)` 而不是 `TabView(.page)`（KTD7）：
 /// 后者的页面在 100 张时不保证懒加载。代价是滚动目标、位置绑定与容器级无障碍动作都得自己补。
 ///
-/// 版式是「一张玻璃卡片铺满可用区，名称贴在图上」。卡片四周留 10pt 是这一版的关键：
-/// 竖图上下本来就会留白，那空白以前和屏幕底色同色等于消失，现在它是卡身的一部分。
-/// 卡身用 Liquid Glass 而不是固定深色——底色跟系统走，浅色模式下不会出现一块突兀的黑板。
+/// 版式是「一页一屏，卡在页内让出 8pt」。卡片自己是玻璃做的，玻璃和屏幕底色必有差别，
+/// 所以卡片必须有一圈能站住的边界（见 `pageBleed`）；图片拿到的是屏幕宽度减 16pt。
+/// 页与页之间因此天然隔着 16pt，滑动时看到的就是这条缝。
+///
+/// 那圈 8pt 内缩放在**页内**而不是页与页之间：页仍然是整整一屏，吸附步长不变，
+/// `paging` 就能继续按容器宽度吸附。若改成页间间距，第 n 页的实际位置是 `n × (宽 + 缝)`，
+/// 与吸附步长差着 `n × 缝` 一路累积，滑到第五张就明显停不准——那时才必须换 `viewAligned`。
+///
+/// 卡片是玻璃做的，而且四周让出 8pt：玻璃必须有能站住的边界（见 `pageBleed`）。
+/// 页与页之间因此天然隔着 16pt，那条缝只在滑动中出现——它和滑动中露出的圆角，
+/// 就是「这是一张卡」的全部证据。
 struct PickerView: View {
 
     let presented: SessionStore.Presented
@@ -23,6 +31,11 @@ struct PickerView: View {
     @State private var autoMoreTask: Task<Void, Never>?
     /// 退场进行到哪一拍了。分两拍是这一下好不好看的关键，见 `playExit()`。
     @State private var exitPhase: ExitPhase = .idle
+    /// 屏幕下沿的安全区高度，交给卡片里的信息条去躲 Home 指示条。
+    ///
+    /// 默认 34 是「第一帧先别跳」的兜底：几何回调要等第一次布局才有值，
+    /// 而信息条在没有值的头一帧会贴到屏幕底边。
+    @State private var bottomInset: CGFloat = 34
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
 
@@ -40,62 +53,44 @@ struct PickerView: View {
 
     private var layout: PickerLayout { PickerLayout(presented: presented) }
 
-    /// 顶部让给系统那一条的高度，从安全区下沿算起。
+    /// 卡片离屏幕四边各让出的距离。
     ///
-    /// **这是一个观测值，不是推导结果。** 78 是这么来的：真机上把内容一路往下挪，
-    /// 挪到卡片顶边不再被那条压住、且看得出间隙为止。54 那版被压住 6pt；68 那版不压了，
-    /// 但只剩一丝缝，整屏看下来就是「贴着」；加到 78 才有了肉眼能认出的间距。
+    /// 这不是留白，是**玻璃能站住的前提**。玻璃的材质和屏幕底色必然有差别，所以卡片铺满屏幕时
+    /// 它自己的轮廓一定会显出来——那条轮廓离屏幕边只有 1~3pt，既不像全屏也不像边框，
+    /// 是三种做法里最难看的。给它 8pt 之后，轮廓变成一圈均匀的边，卡片才是个物体。
     ///
-    /// 所以别拿它当规格去反推。它描述的那条界面不归我们管，也没有任何 API 能读到它的
-    /// 高度（`IntentSystemContext` 只有 currentMode / isVoiceOnly / locale /
-    /// preciseTimestamp），样本量只有一台设备、一个 iOS 版本。换成命名常量只是让它可读，
-    /// 没有让它变得可证。
-    ///
-    /// 所以怎么改它比它现在是多少更重要 —— 失败是单边的：
-    /// - 少了，卡片被压住或贴住，必须修；
-    /// - 多了，顶部多一段空白，基本看不出来。
-    ///
-    /// 再觉得挤就往上加、2pt 一档试，不要重新量。
-    private static let systemClearance: CGFloat = 78
-
-    /// 卡片底边离屏幕底的距离。
-    ///
-    /// 这个数不是为了留白，是为了**别让两个圆角打架**：屏幕自身的圆角半径约 55pt，
-    /// 卡片是 24pt。卡片底边贴得越近，它的左下角就越容易落在屏幕圆角弧的外面，
-    /// 被设备物理圆角切掉一块——两个半径不同的弧交叉，看起来就是「圆角对不上」。
-    ///
-    /// 卡片左右各内缩 10pt，要让那个角落在屏幕圆弧之内：
-    /// `sqrt((55-10)² + (55-b)²) ≤ 55`，解得 `b ≥ 23.4`。取 24。
-    /// 屏幕圆角半径随机型变，被切就往上加，不要为了高度往下压。
-    private static let bottomInset: CGFloat = 24
+    /// 8 的取法：再小轮廓就贴到屏幕边、回到「一条白边」的观感；再大就开始吃图——每 2pt
+    /// 都是受宽度约束的竖图实打实少掉的。这一圈也是页与页之间那条缝的全部来源：
+    /// 页内缩 8，相邻两张卡之间因此隔着 16pt，不需要再给 `LazyHStack` 加间距。
+    private static let pageBleed: CGFloat = 8
 
     var body: some View {
         ZStack {
-            // 底色交回系统：深色模式纯黑、浅色模式纯白。卡片的层次由玻璃自己给，
-            // 不需要我们压一层深灰、再靠「比黑亮一档」去区分卡片和屏幕。
+            // 底色交回系统：深色模式纯黑、浅色模式纯白，不压深灰去「区分卡片和屏幕」。
+            //
+            // 卡片铺满之后，这层底色就是竖图留白本身的样子，也是页与页之间那条缝的样子。
             Rectangle()
                 .fill(.background)
                 .ignoresSafeArea()
 
             pager
-                // 顶部让位。系统在快捷指令运行时会画自己的一条（返回入口 + 停止按钮），
-                // 它压在安全区下方、约 60pt 高，App 内既删不掉也关不上：`IntentSystemContext`
-                // 只有 currentMode / isVoiceOnly / locale / preciseTimestamp，
-                // 判不出「从哪儿发起」，因此也没法只在它出现时才让。
-                // 只能一直让：数值来自真机截图量到的下沿（屏幕顶往下约 100pt，安全区顶 47pt）。
-                .padding(.top, Self.systemClearance)
-                // 上面让掉的，从下面找回来。卡片容器的底边不留在安全区上沿，
-                // 而是一路长到屏幕底；卡片自己再内缩 24pt（见 `bottomInset`），
-                // 那圈距离是给圆角用的，不是留白。
+                // 容器铺满整屏。顶部那条进度通知（返回入口 + 停止按钮）**不在这里让位**，
+                // 让位挪到了卡片内部：内容在「通知下沿」与「屏幕圆角起点」之间居中，
+                // 见 `CardView.contentTopInset` / `contentBottomInset`。
                 //
-                // 为什么不「整体下移」：卡片原本就顶到安全区下沿，再整体挪 54pt，
-                // 底边会出屏 20pt 以上——那不是在屏幕上移动，是把卡切掉一截。
-                // 容器能做的只有「变矮」，所以只能从底部把高度补回来。
-                //
-                // 补回来的这 43pt 对超长竖图是实打实的分辨率：那类图受高度约束，
-                // 卡片矮一截，图就跟着小一圈。普通横图、4:3 竖图受宽度约束，不受影响。
-                .ignoresSafeArea(edges: .bottom)
+                // 这一层以前整块往下让 78pt，那笔高度是从每一张图上扣的。现在它只影响
+                // 卡片内部的构图，不影响卡片的大小；受高度约束的长图因此拿回了那 78pt。
+                .ignoresSafeArea()
                 .allowsHitTesting(store.dismissal == nil)
+        }
+        // 卡片铺满屏幕之后，安全区在卡片内部不存在了，只能在这一层读出来、再交给卡片。
+        //
+        // 挂在 ZStack 上而不是 pager 上：pager 已经 `.ignoresSafeArea()`，它的 `safeAreaInsets`
+        // 是 0——量出来永远是 0 的回调比没有回调更危险。
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.safeAreaInsets.bottom
+        } action: { inset in
+            bottomInset = inset
         }
         // 收尾动作挂在**整块**上，连底色一起淡：只淡内容而留着底色，底下那张空态就露不出来，
         // 屏幕会先空一拍再让空态自己淡入。底色和空态是同一个系统色，一起淡掉看不出区别。
@@ -134,13 +129,12 @@ struct PickerView: View {
         return ScrollView(.horizontal) {
             LazyHStack(spacing: 0) {
                 ForEach(layout.pages, id: \.self) { page in
+                    // 一页 = 一屏；8pt 的内缩在页内，所以吸附步长仍然正好是一屏，
+                    // 不需要给 `LazyHStack` 加间距，也就不需要 `viewAligned`
+                    // （`paging` 按容器宽度吸附，缝宽为 0 时它和页边严格对齐）。
                     pageView(page)
-                        // 卡片内缩。左右各 10pt 是所有图都要付的：图片受宽度约束时，
-                        // 这点内缩就是图上实打实少掉的 20pt。上 8pt 是留给玻璃边缘的；
-                        // 下 24pt 是留给圆角的——少了它，卡片底角会被屏幕自己的圆角切掉。
-                        .padding(.horizontal, 10)
-                        .padding(.top, 8)
-                        .padding(.bottom, Self.bottomInset)
+                        .padding(.horizontal, Self.pageBleed)
+                        .padding(.vertical, Self.pageBleed)
                         .containerRelativeFrame(.horizontal)
                         .containerRelativeFrame(.vertical)
                         .id(page)
@@ -191,6 +185,8 @@ struct PickerView: View {
                     total: presented.loadedCount,
                     state: images.state(for: index),
                     isConfirmed: confirmedIndex == index,
+                    // 卡片自己已经离屏幕底 8pt 了，这 8pt 不能再算进信息条的让位里。
+                    bottomInset: max(bottomInset - Self.pageBleed, 0),
                     // 等下一批的那几秒里会话没有挂起句柄，`pick` 必然返回 false。
                     // 这时卡片要是还挂着选择动作，第一次点按只会亮一圈描边、第二次点按
                     // 什么都不发生，读屏还会把它念成一个必然无效的按钮。所以这一态不接点选
@@ -200,12 +196,8 @@ struct PickerView: View {
                 )
                 .onAppear {
                     // 卡片真正出现在视野里才请求：非图片候选不进预取（U6）。
+                    // 与 `focus(on:)` 不冲突——`load` 只认 `idle`，重复调用是空操作。
                     images.load(index: index, candidate: presented.candidates[index])
-                }
-                .onDisappear {
-                    // 划走的卡不再等这一张。少了这一下，`cancel(index:)` 在生产里没有调用方，
-                    // 每张出现过的卡都会把下载跑到完，可见的那张排在已放弃的传输后面。
-                    images.cancel(index: index)
                 }
             }
         case .tail:
@@ -239,11 +231,9 @@ struct PickerView: View {
             if confirmedIndex != index { confirmedIndex = nil }
             cancelAutoMore()
             store.updateFocus(candidateIndex: index, isOnTailCard: false)
-            images.load(index: index, candidate: presented.candidates[index])
-            images.prefetch(around: index, candidates: presented.candidates)
-            // 位图只留焦点附近这几张：`states` 否则会一路攒到会话结束，
-            // 让缓存预算形同虚设（见 `ImageLoader.trim`）。
-            images.trim(around: index)
+            // 取、预取、修剪是一个动作，交给加载器一次做完：顺序（先预取后修剪）和窗口
+            // 只该有一处定义，散在视图里就会出现「刚预取好又被视图的生命周期取消掉」。
+            images.focus(index: index, candidates: presented.candidates)
         case .tail:
             confirmedIndex = nil
             store.updateFocus(candidateIndex: nil, isOnTailCard: true)
@@ -311,7 +301,8 @@ struct PickerView: View {
 
 /// 列表末尾的状态卡。它不占序号，也不是一个按钮：滑到它就自动续加载（R10a）。
 ///
-/// 跟候选卡同样的玻璃卡身，所以滑到它时画面不换「材质」——只是内容从图变成了一句话。
+/// 跟候选卡一样的玻璃卡身（同一个 concentric 形状）：滑到它时画面不该换「材质」，
+/// 只是内容从一张图变成了一句话。少这一层，尾部会突然出现一块不属于任何一张卡的空地。
 struct TailCardView: View {
 
     let kind: PickerLayout.TailKind
@@ -333,7 +324,7 @@ struct TailCardView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .glassEffect(.regular, in: .rect(cornerRadius: 24, style: .continuous))
+        .glassEffect(.regular, in: ConcentricRectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(kind == .more ? "正在加载下一批" : "已无更多")
     }

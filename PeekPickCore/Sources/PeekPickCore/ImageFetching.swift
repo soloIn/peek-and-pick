@@ -150,25 +150,44 @@ extension ImageFetchFailure {
 /// 取图的硬数字都收在这一个地方，避免图片分支与非图片分支各有一套口径。
 public enum ImageFetchBudget {
 
-    /// 单个候选的响应体上限。图片与非图片共用同一个值：非图片要整包落盘才能出缩略图（U6），
-    /// 给它另一套阈值只会让两条路径的口径漂移。超出即落为失败，不把整个响应读进内存。
-    public static let maxResponseBytes = 16 * 1024 * 1024
+    /// 一张图的响应体上限。
+    ///
+    /// 16MB 那版是按「手机拍的照片几 MB」估的，而 Shortcuts 里传进来的常常是原图导出：
+    /// 一张 45MP 的 JPEG 就有 30–50MB，一张 PNG 截图能到 20MB 以上。那些全部落成
+    /// 「内容太大」，而它们恰恰是最需要看清的那些。上限按**磁盘**给，不按内存给——
+    /// 响应体是流式落盘的（见 `BoundedDownloader`），128MB 只占磁盘，读的时候是映射。
+    public static let maxImageBytes = 128 * 1024 * 1024
 
-    /// 同时在飞的解码数（KTD10）。可见 1 + 预取 2，正好等于它。
-    public static let maxConcurrentDecodes = 3
+    /// 非图片载荷的上限，比图片小一个数量级。
+    ///
+    /// 非图片要整包落盘再交给 QuickLook 出缩略图（U6），而它只是一张缩略图的原料：
+    /// 一个 100MB 的视频下完，屏幕上得到的仍是 1000px 的一帧。这类候选不参与预取，
+    /// 只有真的滑到它时才下载，所以这个值管的是「单次的耐心」，不是「批次的流量」。
+    public static let maxPayloadBytes = 24 * 1024 * 1024
 
-    public static let requestTimeout: TimeInterval = 15
-    public static let resourceTimeout: TimeInterval = 30
+    /// 同时在飞的解码数（KTD10）。可见 1 + 前方预取 3 + 后方 1。
+    public static let maxConcurrentDecodes = 5
+
+    public static let requestTimeout: TimeInterval = 30
+    /// 整包的总时限。大图在蜂窝网络下本来就要几十秒，30 秒那版会把它们一概判成超时，
+    /// 而超时是**可重试**的，于是同一张 40MB 的图会被重下四遍。给到 3 分钟。
+    public static let resourceTimeout: TimeInterval = 180
     public static let maxRedirects = 5
 
+    /// 这一个候选的字节上限。没有 `Content-Type` 的按图片算——那是更宽的那一侧。
+    public static func byteCap(forMIME mime: String?) -> Int {
+        guard let mime, !mime.isEmpty else { return maxImageBytes }
+        return mime.lowercased().hasPrefix("image/") ? maxImageBytes : maxPayloadBytes
+    }
+
     /// 声明的 `Content-Length` 是否仍在预算内。App 侧据此在读字节之前就放弃。
-    public static func allows(declaredLength: Int64) -> Bool {
-        declaredLength <= Int64(maxResponseBytes)
+    public static func allows(declaredLength: Int64, mime: String?) -> Bool {
+        declaredLength <= Int64(byteCap(forMIME: mime))
     }
 
     /// 已经读到的字节数是否仍在预算内。分块读取时每一块都要过这一关。
-    public static func allows(receivedBytes: Int) -> Bool {
-        receivedBytes <= maxResponseBytes
+    public static func allows(receivedBytes: Int, mime: String?) -> Bool {
+        receivedBytes <= byteCap(forMIME: mime)
     }
 }
 
@@ -227,21 +246,33 @@ public struct ImageCacheKey: Hashable, Sendable {
 }
 
 /// 缓存预算。抄公式不抄数值（KTD10）：单图成本取实测字节数，
-/// 上限 = 单图成本 ×（可见 + 预取），夹在 48MB 与 96MB 之间。
+/// 上限 = 单图成本 ×（留在窗口里的张数），夹在 48MB 与 96MB 之间。
+///
+/// 「留在窗口里的张数」= 焦点 1 + 后方 5 + 前方 3 = 9。窗口由 `ImageLoader.trim` 定义，
+/// 缓存必须装得下整个窗口——装不下的话，刚预取好的下一张会在写入时被自己挤掉，
+/// 滑过去仍然要重新请求，预取等于没做。
 public struct ImageCacheBudget: Sendable {
     public let costLimit: Int
     public let countLimit: Int
 
-    public static let lowerBoundBytes = 48 * 1024 * 1024
-    public static let upperBoundBytes = 96 * 1024 * 1024
+    /// 90MB，按位图实测字节（`bytesPerRow × height`）记账。
+    ///
+    /// 以前这里是「单图成本 × 张数」再夹进 48–96MB。公式本身没错，错在成本那个乘数：
+    /// 按 10MB/张 估，而实际解码只到屏幕分辨率（长边约 1160px），一张 3:4 竖图约 4MB。
+    /// 于是算出来的上限是真实用量的两倍多，永远碰不到——一个永远不会触发、也就永远
+    /// 验证不了的边界，等于没写。
+    ///
+    /// 现在只声明总量。能放几张由图自己多大决定，不由「窗口里有几张」决定。
+    public static let standardBytes = 90 * 1024 * 1024
 
-    public init(perImageByteCost: Int, visibleCount: Int = 1, prefetchCount: Int = 2) {
-        let perImage = max(perImageByteCost, 1)
-        let slots = max(visibleCount, 1) + max(prefetchCount, 0)
-        let raw = perImage * slots
-        self.costLimit = min(max(raw, Self.lowerBoundBytes), Self.upperBoundBytes)
-        self.countLimit = max(slots * 3, 8)
+    /// `countLimit` 是兜底不是主控：一堆 20KB 的小图加起来还没一张竖图大，
+    /// 但条目数会无限涨。64 条盖得住任何一次连续滑动。
+    public init(costLimit: Int = standardBytes, countLimit: Int = 64) {
+        self.costLimit = max(costLimit, 1)
+        self.countLimit = max(countLimit, 1)
     }
+
+    public static let standard = ImageCacheBudget()
 }
 
 /// 按实测字节记账的图缓存。
@@ -425,8 +456,8 @@ public actor ImagePipeline {
     /// 等这一张的下载结果，同时登记/撤销等待方。
     ///
     /// 撤销是这里唯一能真正停掉传输的地方：`slot.task` 是非结构化任务，调用方被取消
-    /// 并不会传下去，所以划走的那些卡会把 16MB 一直下完——而连接数只有 3，
-    /// 新进入视野的那张就排在它们后面，表现为几十秒的骨架屏。
+    /// 并不会传下去，所以划走的那些卡会把整包字节一直下完——而连接数只有
+    /// `maxConcurrentDecodes` 条，新进入视野的那张就排在它们后面，表现为几十秒的骨架屏。
     private func waitFor(slot: Slot, key: ImageCacheKey) async -> ImageFetchOutcome {
         let token = UUID()
         // 先取出来：`onCancel` 是 `@Sendable`，捕获一个值比捕获整个 slot 更干净。
@@ -490,33 +521,53 @@ public actor ImagePipeline {
 
 /// 预取范围。
 ///
-/// 两条限制都在这里：焦点两侧各一张（可见 1 + 预取 2 = 并发上限 3），
-/// 以及**已知是「非图片」的候选不预取**——它们要整包落盘才能出缩略图（U6），
-/// 十几条视频的批次在蜂窝网络下会先吃掉几百 MB 才轮到第一张。
+/// 三条限制都在这里：
+/// 1. **前方 3 张、后方 1 张**。以前是「两侧各一张」，那等于只有一张真预取——用户看到的是
+///    「滑到才加载」，因为下一张的请求要等这一张停稳才发得出去；连滑两下就必然看到骨架。
+///    前方三张的意义不是「同时看三张」，而是**一次停稳能覆盖后面两三次滑动**。
+/// 2. 后方只留 1：已经加载过的邻位由 `ImageLoader.trim` 的窗口（后方 5）兜着，
+///    它们是从缓存里拿，不需要提前发请求。
+/// 3. **已知是「非图片」的候选不预取**——它们要整包落盘才能出缩略图（U6），
+///    十几条视频的批次在蜂窝网络下会先吃掉几百 MB 才轮到第一张。
 public struct PrefetchPolicy: Sendable {
 
-    public let radius: Int
+    /// 焦点之后几张。
+    public let ahead: Int
+    /// 焦点之前几张。
+    public let behind: Int
     public let maxConcurrent: Int
 
-    public init(radius: Int = 1, maxConcurrent: Int = ImageFetchBudget.maxConcurrentDecodes) {
-        self.radius = max(radius, 0)
+    /// `behind` 默认 0：**后方本来就已经加载过了**。预取的意义是把「还没下过的」提前下，
+    /// 而左边那几张的字节早在缓存里，再取一次只是把一条连接从真正缺图的那几张手里抢走。
+    /// 回滑不重新请求靠的是缓存保留（见 `ImageLoader.trim`），不是靠预取。
+    public init(
+        ahead: Int = 3,
+        behind: Int = 0,
+        maxConcurrent: Int = ImageFetchBudget.maxConcurrentDecodes
+    ) {
+        self.ahead = max(ahead, 0)
+        self.behind = max(behind, 0)
         self.maxConcurrent = max(maxConcurrent, 1)
     }
 
     public static let standard = PrefetchPolicy()
 
-    /// 该预取哪几张（0-based，按距离由近到远，再按下标由小到大）。
+    /// 该预取哪几张（0-based，按距离由近到远；同一距离内先后方再前方）。
     /// 文本候选与 `knownNonImage` 里的候选都会被剔掉。
     public func prefetchIndices(
         focus: Int,
         candidates: [PreviewCandidate],
         knownNonImage: Set<Int> = []
     ) -> [Int] {
-        guard !candidates.isEmpty, radius > 0 else { return [] }
+        guard !candidates.isEmpty, ahead > 0 || behind > 0 else { return [] }
         let clampedFocus = min(max(focus, 0), candidates.count - 1)
         var result: [Int] = []
-        for distance in 1...radius {
-            for index in [clampedFocus - distance, clampedFocus + distance] {
+        let reach = max(ahead, behind)
+        for distance in 1...reach {
+            var ring: [Int] = []
+            if distance <= behind { ring.append(clampedFocus - distance) }
+            if distance <= ahead { ring.append(clampedFocus + distance) }
+            for index in ring {
                 guard candidates.indices.contains(index) else { continue }
                 guard !knownNonImage.contains(index) else { continue }
                 guard candidates[index].remoteURL != nil else { continue }

@@ -300,13 +300,20 @@ struct ImageFailureTests {
         #expect(ImageFetchFailure.httpStatus(403).shortDescription == "服务器返回 403")
     }
 
-    @Test("响应体上限只有一个 16 MB，刚好在上限内的放行")
-    func singleSizeCap() {
-        #expect(ImageFetchBudget.maxResponseBytes == 16 * 1024 * 1024)
-        #expect(ImageFetchBudget.allows(declaredLength: 16 * 1024 * 1024))
-        #expect(!ImageFetchBudget.allows(declaredLength: 16 * 1024 * 1024 + 1))
-        #expect(ImageFetchBudget.allows(receivedBytes: 16 * 1024 * 1024))
-        #expect(!ImageFetchBudget.allows(receivedBytes: 16 * 1024 * 1024 + 1))
+    @Test("字节上限按类型分两档：图片 128MB、非图片 24MB，没给类型按图片算")
+    func sizeCapDependsOnMIME() {
+        #expect(ImageFetchBudget.maxImageBytes == 128 * 1024 * 1024)
+        #expect(ImageFetchBudget.maxPayloadBytes == 24 * 1024 * 1024)
+        // 45MP 的原始 JPEG 落在 30–50MB，16MB 那版把它们一概判成「内容太大」。
+        #expect(ImageFetchBudget.allows(declaredLength: 40 * 1024 * 1024, mime: "image/jpeg"))
+        #expect(!ImageFetchBudget.allows(declaredLength: 129 * 1024 * 1024, mime: "image/jpeg"))
+        // 没有 Content-Type 的按图片算：很多图床不给，按窄的那一档会误杀。
+        #expect(ImageFetchBudget.byteCap(forMIME: nil) == ImageFetchBudget.maxImageBytes)
+        #expect(ImageFetchBudget.allows(receivedBytes: 30 * 1024 * 1024, mime: nil))
+        // 非图片只是缩略图的原料，128MB 的视频没有意义。
+        #expect(ImageFetchBudget.byteCap(forMIME: "video/mp4") == ImageFetchBudget.maxPayloadBytes)
+        #expect(!ImageFetchBudget.allows(receivedBytes: 25 * 1024 * 1024, mime: "video/mp4"))
+        #expect(ImageFetchBudget.allows(receivedBytes: 25 * 1024 * 1024, mime: "image/png"))
     }
 
     @Test("重试三次，退避约 0.6 / 1.8 / 4 秒，总共最多四次请求")
@@ -646,15 +653,17 @@ struct ImageCacheTests {
         #expect(count == 0)
     }
 
-    @Test("预算按公式现算，夹在 48MB 与 96MB 之间")
-    func budgetClampsIntoRange() {
-        #expect(ImageCacheBudget(perImageByteCost: 1).costLimit == ImageCacheBudget.lowerBoundBytes)
-        #expect(ImageCacheBudget(perImageByteCost: 10 * 1024 * 1024).costLimit == ImageCacheBudget.lowerBoundBytes)
-        #expect(ImageCacheBudget(perImageByteCost: 20 * 1024 * 1024).costLimit == 60 * 1024 * 1024)
-        #expect(ImageCacheBudget(perImageByteCost: 40 * 1024 * 1024).costLimit == ImageCacheBudget.upperBoundBytes)
-        #expect(ImageCacheBudget(perImageByteCost: 20 * 1024 * 1024).countLimit == 9)
-        // 可见 1 + 预取 2 = 3，并发解码上限与它一致。
-        #expect(ImageFetchBudget.maxConcurrentDecodes == 3)
+    @Test("预算只声明总量：能放几张由图多大决定，不由张数决定")
+    func budgetIsDeclaredInBytes() {
+        // 90MB 是明说的数，不再由「单图成本 × 张数」反推。
+        // 那个公式的前提（一张 10–14MB）和解码实际出的尺寸（长边约 1160px，一张约 4MB）
+        // 差了两倍多，算出来的上限永远碰不到，也就永远验证不了。
+        #expect(ImageCacheBudget.standard.costLimit == 90 * 1024 * 1024)
+        #expect(ImageCacheBudget.standard.countLimit == 64)
+        // 显式给值不再被夹：写 200MB 就是 200MB，不存在「写了却不生效」。
+        #expect(ImageCacheBudget(costLimit: 200 * 1024 * 1024).costLimit == 200 * 1024 * 1024)
+        // 可见 1 + 前方预取 3，再留 1 条余量给回滑时补取。
+        #expect(ImageFetchBudget.maxConcurrentDecodes == 5)
     }
 }
 
@@ -669,40 +678,44 @@ struct PrefetchPolicyTests {
 
     private let imageItems = (0..<5).map { "https://example.com/\($0).jpg" }
 
-    @Test("只看焦点两侧各一张")
-    func neighboursOnly() {
+    @Test("只往前取三张，不往后取——后方已经加载过了")
+    func prefetchesForwardOnly() {
         let policy = PrefetchPolicy.standard
         let list = candidates(imageItems)
-        #expect(policy.prefetchIndices(focus: 0, candidates: list) == [1])
-        #expect(policy.prefetchIndices(focus: 2, candidates: list) == [1, 3])
-        #expect(policy.prefetchIndices(focus: 4, candidates: list) == [3])
+        // 预取只补「还没下过的」，左边那几张的字节早在缓存里。
+        // 再取一次等于把一条连接从真正缺图的前方抢走。
+        #expect(policy.prefetchIndices(focus: 0, candidates: list) == [1, 2, 3])
+        // 2：前方 3、4，再往后越界。
+        #expect(policy.prefetchIndices(focus: 2, candidates: list) == [3, 4])
+        // 4 是最后一张：前面没有了。
+        #expect(policy.prefetchIndices(focus: 4, candidates: list).isEmpty)
     }
 
-    @Test("半径放大后按由近到远排")
+    @Test("区间放大后仍按由近到远排，同一距离内先后方再前方")
     func radiusOrdersByDistance() {
-        // 上限松开到 5，否则默认的并发上限 3 会先把结果截断，测不到排序。
-        let policy = PrefetchPolicy(radius: 2, maxConcurrent: 5)
+        // 上限松开，否则默认的并发上限会先把结果截断，测不到排序。
+        let policy = PrefetchPolicy(ahead: 2, behind: 2, maxConcurrent: 6)
         let list = candidates(imageItems)
         #expect(policy.prefetchIndices(focus: 2, candidates: list) == [1, 3, 0, 4])
     }
 
     @Test("已知非图片的候选不进预取范围（U6）")
     func knownNonImagesAreSkipped() {
-        let policy = PrefetchPolicy(radius: 2, maxConcurrent: 5)
+        let policy = PrefetchPolicy(ahead: 2, behind: 2, maxConcurrent: 6)
         let list = candidates(imageItems)
         #expect(policy.prefetchIndices(focus: 2, candidates: list, knownNonImage: [1]) == [3, 0, 4])
     }
 
     @Test("文本候选从不预取")
     func textCandidatesNeverPrefetched() {
-        let policy = PrefetchPolicy(radius: 2)
+        let policy = PrefetchPolicy(ahead: 2, behind: 2)
         let list = candidates(["https://example.com/0.jpg", "这一项是文本", "https://example.com/2.jpg"])
         #expect(policy.prefetchIndices(focus: 0, candidates: list) == [2])
     }
 
-    @Test("并发上限压得住半径")
+    @Test("并发上限压得住范围")
     func maxConcurrentCapsResult() {
-        let policy = PrefetchPolicy(radius: 3, maxConcurrent: 2)
+        let policy = PrefetchPolicy(ahead: 3, behind: 3, maxConcurrent: 2)
         let list = candidates((0..<8).map { "https://example.com/\($0).jpg" })
         #expect(policy.prefetchIndices(focus: 4, candidates: list).count == 2)
     }
@@ -712,7 +725,8 @@ struct PrefetchPolicyTests {
         let policy = PrefetchPolicy.standard
         #expect(policy.prefetchIndices(focus: 0, candidates: []).isEmpty)
         let list = candidates(imageItems)
-        #expect(policy.prefetchIndices(focus: 99, candidates: list) == [3])
-        #expect(policy.prefetchIndices(focus: -5, candidates: list) == [1])
+        // 越界焦点夹到两端，然后按同一个窗口算。夹到最后一张时前方已经没有了。
+        #expect(policy.prefetchIndices(focus: 99, candidates: list).isEmpty)
+        #expect(policy.prefetchIndices(focus: -5, candidates: list) == [1, 2, 3])
     }
 }

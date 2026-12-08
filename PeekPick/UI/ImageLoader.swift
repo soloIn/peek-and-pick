@@ -39,7 +39,7 @@ private final class CancellationBox: @unchecked Sendable {
 /// 一次在飞请求的状态。
 ///
 /// 约束：`continuation` 与 `isSettled` 有锁；其余字段只在 delegate 队列上读写
-/// （URLSession 的 delegate 队列是串行的，所以缓冲区的追加天然互斥）。
+/// （URLSession 的 delegate 队列是串行的，所以缓冲区天然互斥）。
 private final class PendingFetch: @unchecked Sendable {
 
     let originalURL: URL
@@ -47,10 +47,13 @@ private final class PendingFetch: @unchecked Sendable {
 
     // 只在 delegate 队列上读写
     var currentURL: URL
-    var buffer = Data()
     var statusCode = 0
     var mime: String?
     var redirectCount = 0
+    /// 响应体落在这个临时文件里，**不落在内存里**（原因见 `BoundedDownloader`）。
+    var spool: URL?
+    var handle: FileHandle?
+    var receivedBytes = 0
 
     private let lock = NSLock()
     private var continuation: CheckedContinuation<BoundedResponse, Never>?
@@ -59,12 +62,30 @@ private final class PendingFetch: @unchecked Sendable {
     init(
         originalURL: URL,
         box: CancellationBox,
+        spool: URL,
+        handle: FileHandle,
         continuation: CheckedContinuation<BoundedResponse, Never>
     ) {
         self.originalURL = originalURL
         self.box = box
         self.currentURL = originalURL
+        self.spool = spool
+        self.handle = handle
         self.continuation = continuation
+    }
+
+    /// 关掉再交出去：不关的话末尾几 KB 还在句柄的缓冲里，映射出来就是一张截断的图。
+    func closeHandle() {
+        try? handle?.close()
+        handle = nil
+    }
+
+    /// 这次下载不留东西了：关句柄、删文件。重复调用是常态（取消与超限都会走到）。
+    func discardSpool() {
+        closeHandle()
+        guard let spool else { return }
+        self.spool = nil
+        try? FileManager.default.removeItem(at: spool)
     }
 
     /// 恰好恢复一次。取消与「超上限」都会试着收口，重复调用是常态而不是意外。
@@ -78,41 +99,69 @@ private final class PendingFetch: @unchecked Sendable {
         let continuation = self.continuation
         self.continuation = nil
         lock.unlock()
+        // 只有 `.body` 把文件的所有权交出去；其余结局自己收拾。
+        if case .body = response {} else { discardSpool() }
         continuation?.resume(returning: response)
     }
 }
 
 /// 一次下载的结局。
 enum BoundedResponse: Sendable {
-    case body(statusCode: Int, mime: String?, data: Data)
+    /// 响应体已经落在 `fileURL` 上。**文件的所有权归调用方**：谁收下谁删。
+    case body(statusCode: Int, mime: String?, fileURL: URL, byteCount: Int)
     case rejected(ImageFetchFailure)
     case cancelled
 }
 
 /// 把一次请求收成「有上限的一段字节」。
 ///
-/// 这里放三件在 `URLSession.data(for:)` 里做不到的事：
-/// 1. **响应体上限**在流式读取时生效，超了就地掐断，不会先把 200MB 读进内存再发现太大；
-/// 2. **重定向逐跳校验**——不校验的话，一个 `https://` 输入可以 302 到 `http://127.0.0.1`；
-/// 3. **取消**与「超上限」都收口成明确结局，不会挂住等待方。
+/// 这里放四件在 `URLSession.data(for:)` 里做不到的事：
+/// 1. **响应体落盘而不是进内存**。一张 45MP 的原始 JPEG 有 30–50MB，三张同时在飞就是
+///    上百 MB 的 `Data`，而它解码出来的图只有 7MB——中间那些字节本来只需要从磁盘路过一次。
+///    落盘之后上限按磁盘给（128MB），内存峰值与文件大小无关。
+/// 2. **响应体上限**在流式读取时生效，超了就地掐断。
+/// 3. **重定向逐跳校验**——不校验的话，一个 `https://` 输入可以 302 到 `http://127.0.0.1`。
+/// 4. **取消**与「超上限」都收口成明确结局，不会挂住等待方。
 private final class BoundedDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     private let policy: URLSafetyPolicy
+    private let spoolDirectory: URL
     private let lock = NSLock()
     private var pendings: [Int: PendingFetch] = [:]
 
     init(policy: URLSafetyPolicy) {
         self.policy = policy
+        self.spoolDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("peekpick-bodies", isDirectory: true)
+    }
+
+    /// 开一个空的落盘文件。写不进去（磁盘满、目录只读）就走不完整条路径了。
+    private func openSpool() -> (URL, FileHandle)? {
+        do {
+            try FileManager.default.createDirectory(at: spoolDirectory, withIntermediateDirectories: true)
+            let url = spoolDirectory.appendingPathComponent(UUID().uuidString)
+            guard FileManager.default.createFile(atPath: url.path, contents: nil) else { return nil }
+            return (url, try FileHandle(forWritingTo: url))
+        } catch {
+            return nil
+        }
     }
 
     func bytes(for request: URLRequest, originalURL: URL, using session: URLSession) async -> BoundedResponse {
         if Task.isCancelled { return .cancelled }
+        guard let (spool, handle) = openSpool() else { return .rejected(.transport(.interrupted)) }
         // 箱子建在两个闭包之外：`onCancel` 拿不到 continuation 里的局部变量，
         // 而取消必须只落在**这一个**请求上——共用一个「取消全部」会把同屏其它图一起掐死。
         let box = CancellationBox()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                let pending = PendingFetch(originalURL: originalURL, box: box, continuation: continuation)
+                let pending = PendingFetch(
+                    originalURL: originalURL,
+                    box: box,
+                    spool: spool,
+                    handle: handle,
+                    continuation: continuation
+                )
                 let task = session.dataTask(with: request)
                 lock.lock()
                 pendings[task.taskIdentifier] = pending
@@ -162,10 +211,12 @@ private final class BoundedDownloader: NSObject, URLSessionDataDelegate, @unchec
         pending.statusCode = http.statusCode
         pending.mime = http.mimeType
 
-        // 声明的长度就超了，连一个字节都不必读。
+        // 声明的长度就超了，连一个字节都不必读。上限看类型：图片比载荷宽得多。
         let declared = http.expectedContentLength
-        if declared > 0, !ImageFetchBudget.allows(declaredLength: declared) {
-            pending.settle(.rejected(.payloadTooLarge(limit: ImageFetchBudget.maxResponseBytes)))
+        if declared > 0, !ImageFetchBudget.allows(declaredLength: declared, mime: http.mimeType) {
+            pending.settle(
+                .rejected(.payloadTooLarge(limit: ImageFetchBudget.byteCap(forMIME: http.mimeType)))
+            )
             completionHandler(.cancel)
             return
         }
@@ -174,12 +225,21 @@ private final class BoundedDownloader: NSObject, URLSessionDataDelegate, @unchec
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard let pending = pending(for: dataTask) else { return }
-        pending.buffer.append(data)
+        pending.receivedBytes += data.count
         // 声明的长度可能缺失或撒谎，所以每读一块都要自己数。
-        guard ImageFetchBudget.allows(receivedBytes: pending.buffer.count) else {
-            pending.settle(.rejected(.payloadTooLarge(limit: ImageFetchBudget.maxResponseBytes)))
+        guard ImageFetchBudget.allows(receivedBytes: pending.receivedBytes, mime: pending.mime) else {
+            pending.settle(
+                .rejected(.payloadTooLarge(limit: ImageFetchBudget.byteCap(forMIME: pending.mime)))
+            )
             dataTask.cancel()
             return
+        }
+        do {
+            try pending.handle?.write(contentsOf: data)
+        } catch {
+            // 写到一半失败（磁盘满）：这条候选只能落失败，重试也可能再满，但那是上层的事。
+            pending.settle(.rejected(.transport(.interrupted)))
+            dataTask.cancel()
         }
     }
 
@@ -216,8 +276,9 @@ private final class BoundedDownloader: NSObject, URLSessionDataDelegate, @unchec
             return
         }
         pending.currentURL = target
-        // 换了一站，响应体重来——不重置就会把上一跳的字节和这一跳的拼在一起。
-        pending.buffer.removeAll(keepingCapacity: true)
+        // 换了一站，响应体重来——不截断就会把上一跳的字节和这一跳的拼在一起。
+        try? pending.handle?.truncate(atOffset: 0)
+        pending.receivedBytes = 0
         pending.statusCode = 0
         pending.mime = nil
         completionHandler(request)
@@ -239,8 +300,20 @@ private final class BoundedDownloader: NSObject, URLSessionDataDelegate, @unchec
             pending.settle(.cancelled)
             return
         }
+        pending.closeHandle()
+        guard let spool = pending.spool else {
+            pending.settle(.rejected(.decodeFailed))
+            return
+        }
+        // 所有权转移给调用方，`discardSpool` 从此不再管这个文件。
+        pending.spool = nil
         pending.settle(
-            .body(statusCode: pending.statusCode, mime: pending.mime, data: pending.buffer)
+            .body(
+                statusCode: pending.statusCode,
+                mime: pending.mime,
+                fileURL: spool,
+                byteCount: pending.receivedBytes
+            )
         )
     }
 }
@@ -274,8 +347,9 @@ final class URLSessionImageFetcher: ImageFetching {
             return .cancelled
         case .rejected(let failure):
             return .failed(failure)
-        case .body(let statusCode, let mime, let data):
-            return Self.classify(statusCode: statusCode, mime: mime, data: data, targetPixel: targetPixel)
+        case .body(let statusCode, let mime, let fileURL, _):
+            defer { try? FileManager.default.removeItem(at: fileURL) }
+            return Self.classify(statusCode: statusCode, mime: mime, fileURL: fileURL, targetPixel: targetPixel)
         }
     }
 
@@ -302,6 +376,23 @@ final class URLSessionImageFetcher: ImageFetching {
         request.httpMethod = "GET"
         request.setValue("image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
         return request
+    }
+
+    /// 落盘的那一份读成**映射**再走同一条判断。
+    ///
+    /// `.mappedIfSafe` 是这里的关键：判断「这是不是图」只需要文件头，而映射让 ImageIO
+    /// 按需把页读进来，一张 45MP 的 JPEG 不会因为这一步整份驻留内存。文件随后就被删掉，
+    /// 映射仍然有效（unlink 只断开路径，inode 活到最后一个引用消失）。
+    static func classify(
+        statusCode: Int,
+        mime: String?,
+        fileURL: URL,
+        targetPixel: Int
+    ) -> ImageFetchOutcome {
+        guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe) else {
+            return .failed(.decodeFailed)
+        }
+        return classify(statusCode: statusCode, mime: mime, data: data, targetPixel: targetPixel)
     }
 
     /// App 层唯一决定「这张是图 / 非图载荷 / 哪种失败」的地方。
@@ -402,9 +493,30 @@ final class ImageLoader: ObservableObject {
     /// 但这个事实不能跟着丢——否则它又会被排进预取，把整个视频再下一遍。
     private var nonImageIndices: Set<Int> = []
 
+    /// 正在为预取而飞的序号。焦点一变就要按这个集合去掐：预取的意义是「提前」，
+    /// 一旦用户已经看到那一张，它就从预取降级成「抢连接的东西」。
+    private var prefetching: Set<Int> = []
+
+    /// 延迟发出的那次预取。连续快滑时只保留最后一个，中间那些直接作废。
+    private var prefetchTask: Task<Void, Never>?
+
+    /// 位图预算与保留规则。
+    ///
+    /// 保留的边界是**字节**，不是张数。以前这里写「后方 5 + 焦点 + 前方 3」，一共 9 张，
+    /// 那个 9 是凭空定的一次性数字：一张 1160px 的竖图约 4MB，9 张才 36MB，而预算是 90MB，
+    /// 于是预算闲着、第 10 张却被扔掉——这就是「往回滑两张也要重新下载」的直接原因。
+    ///
+    /// 现在只钉住一件必须钉的事：前方 `retainedAhead` 张不淘汰。预取发出去的结果必须落在
+    /// 窗口里，否则下一拍就被自己剪掉，预取等于没做。其余全部交给字节预算，能留多少留多少。
+    ///
+    /// 预算与 `ImageCache` 是同一个数（`budget.costLimit`）：`states` 和缓存装的是同一批
+    /// `DecodedImage`，两处各留一份账、却指同一个东西，写两个数只会互相打脸。
+    private let bitmapBudget: Int
+    static let retainedAhead = 3
+
     init(
         fetcher: any ImageFetching = URLSessionImageFetcher(),
-        budget: ImageCacheBudget = ImageCacheBudget(perImageByteCost: 14 * 1024 * 1024),
+        budget: ImageCacheBudget = .standard,
         prefetchPolicy: PrefetchPolicy = .standard,
         retryPolicy: RetryPolicy = .standard,
         thumbnails: (any ThumbnailGenerating)? = ThumbnailGenerator(provider: QLThumbnailProvider())
@@ -413,6 +525,7 @@ final class ImageLoader: ObservableObject {
         self.pipeline = ImagePipeline(fetcher: fetcher, cache: cache, policy: retryPolicy)
         self.prefetchPolicy = prefetchPolicy
         self.thumbnails = thumbnails
+        self.bitmapBudget = budget.costLimit
     }
 
     func state(for index: Int) -> State {
@@ -438,7 +551,7 @@ final class ImageLoader: ObservableObject {
         start(index: index, candidate: candidate, priority: .userInitiated)
     }
 
-    /// 焦点变化时顺带把两侧也取上。
+    /// 立即把前方几张取上（测试与 `focus` 的延迟版共用这一处）。
     func prefetch(around index: Int, candidates: [PreviewCandidate]) {
         let targets = prefetchPolicy.prefetchIndices(
             focus: index,
@@ -446,24 +559,55 @@ final class ImageLoader: ObservableObject {
             knownNonImage: knownNonImageIndices
         )
         for target in targets where state(for: target) == .idle {
+            prefetching.insert(target)
             start(index: target, candidate: candidates[target], priority: .utility)
         }
     }
 
-    /// 离屏：不再等这一张。已经在飞的请求不会白费——结果照样进缓存（U5 的顺序要求）。
+    /// 焦点换了：先把连接让给这一张，再把前方铺开，最后按字节收掉远处的位图。
     ///
-    /// 状态必须在这里就退回 `idle`：任务被取消之后不会再有 `apply` 来改状态，
-    /// 只掐任务的话这张卡会永远停在骨架屏上，滑回来也再不会重取（`load` 只认 `idle`）。
-    func cancel(index: Int) {
-        guard tasks[index] != nil else { return }
-        invalidate(index: index)
-        if state(for: index) == .loading {
-            states[index] = .idle
+    /// 顺序是这一版的核心，三步各自解决一件事：
+    /// 1. **掐预取**——带宽是按比例分的，三张预取在飞时焦点这张只有 1/4 的速度。
+    ///    用户等的是眼前这一张，不是总吞吐，所以切页时先把预取让出来。
+    /// 2. **取焦点**——立刻发，不等任何东西。
+    /// 3. **延迟预取**——停 200ms 再铺。连续快滑时中间那几张的预取全是白下的，
+    ///    而这一下静默正好把它们滤掉；停稳之后再取，取到的就是用户真正要看的。
+    func focus(index: Int, candidates: [PreviewCandidate]) {
+        guard candidates.indices.contains(index) else { return }
+        cancelPrefetch(keeping: index)
+        load(index: index, candidate: candidates[index])
+        trim(around: index)
+        schedulePrefetch(around: index, candidates: candidates)
+    }
+
+    /// 掐掉所有在飞的预取，只留 `keeper`（就是当前这张）那份。
+    ///
+    /// 取消的代价是零：这些请求的结果本来就没人在等，而已经下完落进缓存的那部分不受影响
+    /// ——缓存归管线管，与任务生死无关。
+    private func cancelPrefetch(keeping keeper: Int) {
+        for target in prefetching where target != keeper {
+            invalidate(index: target)
+            if state(for: target) == .loading {
+                states[target] = .idle
+            }
+        }
+        prefetching.removeAll()
+    }
+
+    private func schedulePrefetch(around index: Int, candidates: [PreviewCandidate]) {
+        prefetchTask?.cancel()
+        prefetchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled, let self else { return }
+            self.prefetch(around: index, candidates: candidates)
         }
     }
 
     /// 会话收口：状态与在飞任务全部作废。
     func reset() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        prefetching.removeAll()
         for task in tasks.values { task.cancel() }
         tasks.removeAll()
         generations.removeAll()
@@ -475,23 +619,50 @@ final class ImageLoader: ObservableObject {
         Task { await pipeline.clearCache() }
     }
 
-    /// 只保留焦点附近这几张的解码位图，其余退回 `idle`。
+    /// 按字节预算收位图：超过 90MB 就按「离焦点多远」从最远的开始退成 idle。
     ///
-    /// `states` 是真正的显示缓存：它强持有 `DecodedImage`，所以 `ImageCache` 按字节淘汰
-    /// 并不能释放任何内存——被淘汰的那张还在这里被引用着。不修剪的话，翻过多少张就积累多少张：
-    /// 按出货 `targetPixel` 算，一张 3:4 竖图约 4MB，100 张候选浏览到底就是几百 MB，
-    /// 在快捷指令的前台预算里被系统按内存压力杀掉，调用方拿到的是系统错误而不是结构化取消。
+    /// 两个边界分开管，因为它们不同的量纲：
+    /// - **已解码的图**占字节，按预算淘汰。能留几张取决于每张多大，不取决于窗口大小——
+    ///   这就是「后方 5 张」被拿掉的原因。
+    /// - **在飞的请求**不占字节（还没解出像素），预算管不住它们，所以只能按距离设界：
+    ///   前后各 `ahead` 张之外的一律取消。少了这一条，快速连滑几十张会让几十个请求同时飞，
+    ///   焦点这张排在最后。
     ///
-    /// `.failed` / `.nonImage` 不动：它们承载用户可见状态、不占像素。被修剪的卡片重新回到
-    /// 视野时会再走一次 `load`，从字节有界的 `ImageCache` 里直接命中，不走网络。
-    func trim(around focus: Int, radius: Int = 2) {
-        let span = max(radius, 0)
-        let keep = (focus - span)...(focus + span)
+    /// `.failed` / `.nonImage` 不动：它们承载用户可见状态、不占像素。
+    /// 被淘汰的卡片重新回到视野时会再走一次 `load`，从字节同样有界的 `ImageCache` 里命中，
+    /// 不走网络——除非连缓存也淘汰了它，那才是真的重下。
+    func trim(around focus: Int, ahead: Int = retainedAhead) {
+        let frontEdge = focus + max(ahead, 0)
+        let keep = (focus - max(ahead, 0))...frontEdge
+
         for (index, state) in states where !keep.contains(index) {
-            guard case .image = state else { continue }
+            guard case .loading = state else { continue }
             states[index] = .idle
             invalidate(index: index)
         }
+
+        var total = states.values.reduce(0) { $0 + Self.byteCost(of: $1) }
+        guard total > bitmapBudget else { return }
+
+        let victims = states
+            .filter { index, state in
+                guard !keep.contains(index) else { return false }
+                guard case .image = state else { return false }
+                return true
+            }
+            .sorted { abs($0.key - focus) > abs($1.key - focus) }
+
+        for (index, state) in victims {
+            guard total > bitmapBudget else { break }
+            total -= Self.byteCost(of: state)
+            states[index] = .idle
+        }
+    }
+
+    /// 一张卡当前占多少像素内存。只有 `.image` 有。
+    private static func byteCost(of state: State) -> Int {
+        guard case .image(let image) = state else { return 0 }
+        return image.byteCost
     }
 
     // MARK: 内部
@@ -547,6 +718,7 @@ final class ImageLoader: ObservableObject {
 
         if generations[index] == generation {
             tasks[index] = nil
+            prefetching.remove(index)
         }
     }
 

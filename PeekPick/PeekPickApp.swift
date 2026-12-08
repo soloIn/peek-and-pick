@@ -22,7 +22,7 @@ struct PeekPickApp: App {
     /// 不是给用户的功能入口（R14 禁的是「能自己点进去的试玩界面」），也只有 DEBUG 编进去。
     private func seedUITestSessionIfRequested() {
         let arguments = ProcessInfo.processInfo.arguments
-        // 视觉验证用：三种比例各一张，检查玻璃卡身、序号徽标与文件名在竖/横/方图上的位置。
+        // 视觉验证用：三种比例各一张，检查图片的缩放与居中、以及序号+名称在竖/横/方图上的落点。
         if arguments.contains("-uiTestSeedImages") {
             let urls = [
                 "https://picsum.photos/seed/peek1/900/1200",

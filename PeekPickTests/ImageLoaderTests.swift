@@ -189,23 +189,24 @@ struct ImageLoaderTests {
         #expect(count == 2)
     }
 
-    @Test("取消后回到 idle——取消不出现在界面上，也不会留下永久骨架")
-    func cancelReturnsToIdle() async {
+    @Test("窗口外的卡回到 idle——取消不出现在界面上，也不会留下永久骨架")
+    func trimmedLoadingReturnsToIdle() async {
         let fetcher = GatedFetcher(outcome: .image(makeImage(300, 300)))
         let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
         let candidates = makeCandidates(imageItems)
 
-        loader.load(index: 0, candidate: candidates[0])
-        await waitUntil { loader.state(for: 0) == .loading }
-        #expect(loader.state(for: 0) == .loading)
+        loader.load(index: 4, candidate: candidates[4])
+        await waitUntil { loader.state(for: 4) == .loading }
+        #expect(loader.state(for: 4) == .loading)
 
-        loader.cancel(index: 0)
-        #expect(loader.state(for: 0) == .idle)
+        // 焦点挪到 0，窗口收到只剩 0：4 身上那次在飞的加载要被打断并退回 idle。
+        loader.trim(around: 0, ahead: 0)
+        #expect(loader.state(for: 4) == .idle)
 
         // 放行之后那次迟到的回调无权再改状态。
         await fetcher.release()
         try? await Task.sleep(for: .milliseconds(20))
-        #expect(loader.state(for: 0) == .idle)
+        #expect(loader.state(for: 4) == .idle)
     }
 
     @Test("文本候选从不取图")
@@ -272,14 +273,16 @@ struct ImageLoaderTests {
         #expect(loader.knownNonImageIndices == [1])
 
         loader.prefetch(around: 2, candidates: candidates)
-        await waitUntil { loader.state(for: 3) == .nonImage(mime: "video/mp4") }
+        await waitUntil { loader.state(for: 4) == .nonImage(mime: "video/mp4") }
         let urls = await fetcher.requestedURLs
-        // 预取范围是两侧的 1 与 3；1 已知非图片被跳过，所以总共只有两次请求：
-        // 进入视野那次（1）和预取那次（3）。
-        #expect(Set(urls) == Set([candidates[1].remoteURL!, candidates[3].remoteURL!]))
+        // 预取范围只有前方 3 与 4（后方不取）；1 已知非图片也不在里面。
+        // 总共三次请求：进入视野那次（1），以及预取的那两张（3、4）。
+        #expect(Set(urls) == Set([
+            candidates[1].remoteURL!, candidates[3].remoteURL!, candidates[4].remoteURL!,
+        ]))
     }
 
-    @Test("预取只在焦点两侧，并发不会超过三张")
+    @Test("预取只覆盖前方三张")
     func prefetchStaysNearby() async {
         let image = makeImage(200, 200)
         let fetcher = ScriptedFetcher([.image(image)])
@@ -287,9 +290,33 @@ struct ImageLoaderTests {
         let candidates = makeCandidates((0..<10).map { "https://example.com/\($0).jpg" })
 
         loader.prefetch(around: 5, candidates: candidates)
-        await waitUntil { loader.state(for: 4) == .image(image) && loader.state(for: 6) == .image(image) }
+        await waitUntil {
+            [6, 7, 8].allSatisfy { loader.state(for: $0) == .image(image) }
+        }
         let urls = await fetcher.requestedURLs
-        #expect(Set(urls) == Set([candidates[4].remoteURL!, candidates[6].remoteURL!]))
+        #expect(Set(urls) == Set([6, 7, 8].map { candidates[$0].remoteURL! }))
+        // 后方不该被取：4 早就加载过了，再请求一次只是占掉一条连接。
+        #expect(loader.state(for: 4) == .idle)
+    }
+
+    @Test("切页时掐掉在飞的预取，把连接让给焦点")
+    func focusCancelsInFlightPrefetch() async {
+        let fetcher = GatedFetcher(outcome: .image(makeImage(200, 200)))
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
+        let candidates = makeCandidates((0..<20).map { "https://example.com/\($0).jpg" })
+
+        // 预取 1、2、3 之后它们都停在闸门后面。
+        loader.prefetch(around: 0, candidates: candidates)
+        await waitUntil { loader.state(for: 2) == .loading }
+
+        // 焦点落到 1：它是 keeper，2、3 该被让出去。
+        // 这一步在 `trim` 的保护范围之内（0..4），所以 2 变 idle 只能是取消预取造成的。
+        loader.focus(index: 1, candidates: candidates)
+        #expect(loader.state(for: 1) == .loading, "焦点这张不能被自己掐掉")
+        #expect(loader.state(for: 2) == .idle, "在飞的预取让出连接")
+        #expect(loader.state(for: 3) == .idle)
+
+        await fetcher.release()
     }
 
     @Test("目标像素由显示尺寸算出来，并夹在护栏内")
@@ -302,9 +329,10 @@ struct ImageLoaderTests {
     }
 
     /// `states` 强持有解码位图，是真正的显示缓存——它不放手，`ImageCache` 淘汰多少都不释放内存。
-    /// 翻完一批 100 张竖图会攒到几百 MB，在快捷指令的前台预算里被 jetsam 杀掉。
-    @Test("焦点移动后只保留窗口内的位图，其余退回 idle")
-    func trimKeepsRetentionBounded() async {
+    /// 但保留的边界是**字节**，不是张数：90MB 装得下二十来张 1160px 的竖图，
+    /// 按「9 张」硬砍会在预算还很宽裕时就把第 10 张扔掉，回滑就要重新下载。
+    @Test("预算够就都留着——不再按张数硬砍")
+    func trimKeepsBitmapsWithinBudget() async {
         let image = makeImage(200, 200)
         let fetcher = ScriptedFetcher([.image(image)])
         let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
@@ -314,14 +342,35 @@ struct ImageLoaderTests {
             loader.load(index: index, candidate: candidates[index])
             await waitUntil { loader.state(for: index) == .image(image) }
         }
-        let loaded = (0..<10).filter { loader.state(for: $0) == .image(image) }.count
-        #expect(loaded == 10, "修剪之前应当都留着")
-
-        loader.trim(around: 9, radius: 2)
+        // 10 张 200×200 加起来约 1.6MB，离默认的 90MB 很远。
+        loader.trim(around: 9, ahead: 0)
 
         let kept = (0..<10).filter { loader.state(for: $0) == .image(image) }
-        #expect(kept == [7, 8, 9], "只该留下焦点两侧的两张")
-        // 被修剪的那张重新进入视野时要还能再取一次，而不是永远卡在旧结局上。
+        #expect(kept.count == 10, "预算装得下就不该扔")
+    }
+
+    @Test("预算不够时从离焦点最远的开始淘汰")
+    func trimEvictsFarthestFirst() async {
+        let image = makeImage(200, 200)
+        let fetcher = ScriptedFetcher([.image(image)])
+        // 只给三张的预算；`ahead` 传 0，把前方的保护区让开，单看字节这条规则。
+        let loader = ImageLoader(
+            fetcher: fetcher,
+            budget: ImageCacheBudget(costLimit: image.byteCost * 3),
+            thumbnails: nil
+        )
+        let candidates = makeCandidates((0..<20).map { "https://example.com/\($0).jpg" })
+
+        for index in 0..<10 {
+            loader.load(index: index, candidate: candidates[index])
+            await waitUntil { loader.state(for: index) == .image(image) }
+        }
+
+        loader.trim(around: 9, ahead: 0)
+
+        let kept = (0..<10).filter { loader.state(for: $0) == .image(image) }
+        #expect(kept == [7, 8, 9], "留下的必须是离焦点最近的三张")
+        // 被淘汰的那张重新进入视野时要还能再取一次，而不是永远卡在旧结局上。
         loader.load(index: 0, candidate: candidates[0])
         await waitUntil { loader.state(for: 0) == .image(image) }
         #expect(loader.state(for: 0) == .image(image))
@@ -336,7 +385,7 @@ struct ImageLoaderTests {
         loader.load(index: 0, candidate: candidates[0])
         await waitUntil { loader.state(for: 0) == .failed(.notFound) }
 
-        loader.trim(around: 9, radius: 1)
+        loader.trim(around: 9, ahead: 1)
         #expect(loader.state(for: 0) == .failed(.notFound))
     }
 

@@ -1,27 +1,84 @@
 import SwiftUI
 import PeekPickCore
 
-/// 一张卡 = 一整屏，但是**一张真的卡片**：圆角、玻璃卡身、贴着图的名字。
+/// 一张卡 = 一屏减去四周 8pt（内缩在 `PickerView.pageBleed`：玻璃需要一圈站得住的边界）。
 ///
-/// 之前这里是一条 `Color.black` 铺满，图片 aspectFit 居中——结果竖图上下各留一百多 pt
-/// 的纯黑，那空白和屏幕底色同一个值，在视觉上等于「什么都没有」。现在同样的空白属于
-/// 卡片的玻璃卡身，是留白而不是缺口。
+/// 版式是三件事叠起来的结果：
+/// 1. 图片按比例缩放（aspectFit，绝不裁），在**通知下沿与圆角起点之间垂直居中**；
+/// 2. 序号和名称合成一颗玻璃胶囊，**浮在图片之上**、贴卡片底部，序号在前、名称在后；
+/// 3. 卡角与屏幕圆角同心，滑动时露出的就是这一圈。
 ///
-/// 为什么不用固定深色卡底：玻璃要跟着系统深浅走，浅色模式下给一张深灰卡会让整屏像贴纸。
-/// 玻璃自己会随环境取样，卡身因此没有「颜色」这个属性。
+/// **为什么信息条浮在图片上，而不是在它下面占一行。** 占一行要从图片里拿走约 65pt。
+/// 竖图受宽度约束，这笔账看不出来；比 1:2 更长的图受高度约束，那是实打实少掉的一截，
+/// 而长图恰恰是最需要看清的。浮起来之后这段高度全部还给了图片。代价有两个，都接受：
+/// 胶囊盖住照片底部一条，以及名称又回到了照片上——但这次它坐在玻璃上，可读性由材质
+/// 保证而不是由「压在纯色留白上」保证，系统自己的快捷指令底栏就是这么做的。
 ///
-/// 图片仍然 aspectFit，不裁切。照抄 mac 的 `.fill` 在这里是错的——mac 的卡片宽度是按
-/// 图片宽高比算的，它的 fill 从不裁图；搬到固定屏宽上，竖长图会被上下切掉，而用户选
-/// 回去的是整张图，预览这一步就白看了。
+/// **为什么改成居中（以前是底对齐）。** 底对齐把左右两侧空出来的高度**全堆在上方**：
+/// 一张 1.6:1 的竖图在这块屏上要空出 230pt 以上，照片整个沉在屏幕下半部分，上方是一块
+/// 什么都没发生的白。居中之后上下各空一半，重心回到画面中间，也顺手让「顶部那条通知
+/// 压不压得住照片」不再取决于每张图的宽高比。
+///
+/// 代价几乎为零：放图的盒子只少了 41pt，比 1:2.1 更短的图（3:4、4:5、9:16 都在里面）
+/// 一张都不缩，只有整屏截图那一类会小 3% 左右。换来的是每张图整体上移约 100pt。
+///
+/// **为什么不再用固定深色卡底。** 底色交回系统（深色纯黑、浅色纯白），照片自己在任何底色上
+/// 都是主角；压一层深灰只会让浅色模式下出现一块突兀的黑板。
+///
+/// **为什么图片仍然 aspectFit 不裁切。** 照抄 mac 的 `.fill` 在这里是错的——mac 的卡片
+/// 宽度是按图片宽高比算的，它的 fill 从不裁图；搬到固定屏宽上，竖长图会被上下切掉，
+/// 而用户选回去的是整张图，预览这一步就白看了。
 struct CardView: View {
 
-    private static let cornerRadius: CGFloat = 24
-
-    /// 正文要避开左上角那枚序号胶囊。
+    /// 卡片圆角只在滑动中可见，所以这个值只影响「滑动时的样子」。
     ///
-    /// 跟着字号一起放大，不写死：固定值在小字号下白留一段、在最大辅助字号下又不够高
-    /// （胶囊本身会随 `.caption2` 长大），两头都会撞在一起。
-    @ScaledMetric(relativeTo: .caption2) private var textTopInset: CGFloat = 46
+    /// **不写死半径。** 卡片与屏幕等大，任何固定的半径都会和屏幕自己的圆角错位：取 44 时
+    /// 卡角落在屏幕圆角之外、被屏幕切掉，对角线上留下约 4.5pt 的底色月牙，玻璃那圈高光
+    /// 也在这里被切断（这就是上一版左下角那道悬空弧线）；取 56 则反过来，卡角比屏幕弯得缓，
+    /// 四个角各留一枚更小的月牙。差值随机型变（屏幕圆角约 47–55pt），没有哪个常数是对的。
+    ///
+    /// `ConcentricRectangle` 让卡角直接跟所在容器的圆角走，静止时两张弧完全重合，
+    /// 月牙和高光断口一起消失；滑动时露出的边缘曲率与设备自身一致。
+    ///
+    /// 它在解析不出容器半径时会退化成直角——那个退化状态同样是干净的（四个角由屏幕自己切），
+    /// 只是滑动的边缘不带弧度。没有第三种坏结果。
+    private static let cardShape = ConcentricRectangle()
+
+    /// 内容区的上边：系统那条进度通知的下沿。
+    ///
+    /// **观测值，不是推导结果。** 真机上量到的位置是屏幕顶往下约 96pt（快捷指令运行时
+    /// 那条白底的「停止」胶囊）。它不归我们管，也没有任何 API 能读到它的高度：
+    /// `IntentSystemContext` 只有 currentMode / isVoiceOnly / locale / preciseTimestamp。
+    /// 所以这个数换机型、换 iOS 版本都要重看，写法上按「2pt 一档、少了会被压住」调。
+    ///
+    /// 96 是屏幕坐标，卡片自己离屏幕顶 8pt（`PickerView.pageBleed`），所以这里减掉。
+    ///
+    /// 值得说明的是：改成垂直居中之后，这个数**错一半代价**——偏 20pt 只让内容整体偏 10pt。
+    /// 以前它是整块下移的距离，错 20pt 就是实打实压住 20pt 的照片。
+    private static let contentTopEdge: CGFloat = 88
+
+    /// 内容区的下边：屏幕圆角的起点（设备圆角半径约 55pt，同样减掉卡片那 8pt）。
+    ///
+    /// 它只参与「中线在哪」的计算，不是一条硬边界——见 `contentTopInset`。
+    private static let contentBottomEdge: CGFloat = 47
+
+    /// 让内容居中用的上内边距。
+    ///
+    /// 在 `[contentTopEdge, 卡片高 − contentBottomEdge]` 之间居中，与「把盒子整体下移
+    /// `contentTopEdge − contentBottomEdge`」是同一件事：两个区间的中点相同。
+    ///
+    /// 差别只在**最大高度**。真的上下都留白的话，盒子只有 701 高，比 1:2.1 更长的图
+    /// 会被压小——而且是既缩高又缩窄，两侧各空出一条白边，比让它压进圆角难看得多。
+    /// 下边那条留白本来只是为了不把照片塞进屏幕圆角，而一张铺满宽度的照片压在圆角上
+    /// 是正常的（系统相册里就是这样）。所以只让上边。
+    private static let contentTopInset: CGFloat = contentTopEdge - contentBottomEdge
+
+    /// 浮层胶囊底边离卡片底边的余量，加在安全区之上。
+    private static let captionGap: CGFloat = 8
+    /// 胶囊自身的高度（footnote 一行 + 上下各 9 的内边距）。
+    ///
+    /// 只有一个用处：让文本卡的正文躲开它。图片卡不需要这个数——图片本来就该铺到胶囊底下。
+    private static let captionHeight: CGFloat = 34
 
     let candidate: PreviewCandidate
     /// 1-based，全会话序号。
@@ -30,6 +87,11 @@ struct CardView: View {
     let state: ImageLoader.State
     /// 第一次点按之后、第二次点按之前的那一态。它的全部表现就是一圈主题色描边。
     let isConfirmed: Bool
+    /// 底部信息条要给 Home 指示条让出的距离，由容器把真实安全区传进来。
+    ///
+    /// 卡片是铺满屏幕的，安全区在它这儿不存在了——但文字不能压到指示条上，
+    /// 所以这一份 inset 必须原样交回到信息条手上。
+    let bottomInset: CGFloat
     /// 传 `nil` 表示这张卡不接受点选。浏览里永远是有的；保留可选是为了让「按不动的卡」
     /// 不至于被读屏读成一个必然无效的按钮。
     let onSelect: (() -> Void)?
@@ -41,30 +103,23 @@ struct CardView: View {
     }
 
     private var plate: some View {
-        ZStack {
-            content
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipShape(.rect(cornerRadius: Self.cornerRadius, style: .continuous))
-        .glassEffect(.regular, in: .rect(cornerRadius: Self.cornerRadius, style: .continuous))
-        // 序号锚在**卡片**左上角，不跟图片走。
-        //
-        // 它一度只挂在图片自身的 overlay 上：图是 aspectFit，所以竖图时它贴着图顶、
-        // 横图时又跑到更高的位置——左右滑一趟，同一个数字在同屏里上下跳。现在所有形态
-        // （图片、文本、加载中、失败）共用这一个锚点，位置固定，跨越比例也不动。
-        .overlay(alignment: .topLeading) {
-            indexBadge.padding(12)
-        }
-        // 常态不另画边：玻璃自带的那一圈边缘就是卡片的轮廓，再叠一条只会让它变成
-        // 「一个带描边的框」。浅色下玻璃边界偏弱是材质本身的性质，不该用一条假边去补。
-        .overlay {
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // 裁切与卡身共用同一个形状：卡角跟屏幕圆角走（见 `cardShape`）。
+            .clipShape(Self.cardShape)
+            // 玻璃跟着卡走。它在两处显形：卡片四周那圈 8pt 的边缘，以及深色模式下
+            // 竖图留白处比纯黑略亮的一层——那圈 8pt 内缩本来就是给它让的。
+            .glassEffect(.regular, in: Self.cardShape)
+            // 信息条浮在内容之上，不参与布局：图片因此拿到整张卡的高度。
+            .overlay(alignment: .bottomLeading) { caption }
             // 选中是唯一需要说明的状态，说明方式只有一圈描边——没有文案，没有徽标。
             // 用 opacity 而不是 if：条件插入会让描边在动画里跳一下位置。
-            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                .strokeBorder(Color.accentColor, lineWidth: 2.5)
-                .opacity(isConfirmed ? 1 : 0)
-                .allowsHitTesting(false)
-        }
+            .overlay {
+                Self.cardShape
+                    .stroke(Color.accentColor, lineWidth: 2.5)
+                    .opacity(isConfirmed ? 1 : 0)
+                    .allowsHitTesting(false)
+            }
     }
 
     /// 点选与它的读屏等价物只在真的有动作时才挂上去。
@@ -101,50 +156,63 @@ struct CardView: View {
         }
     }
 
-    // MARK: 贴卡的两件东西
+    // MARK: 浮层信息条
 
-    /// 序号悬浮在卡片左上角。
+    /// 序号在前、名称在后，一颗浮在内容之上的玻璃胶囊。
     ///
-    /// 它一度被搬到顶栏右上（那里写成「3 / 12」），理由是同一件事不该说两遍。现在顶栏整条撤掉了——
-    /// 系统在快捷指令运行时会在屏幕最上面画自己的一条，我们只能让开——于是这个数回到卡片上。
+    /// 它一度是压在一整条留白上的信息行（占掉约 65pt）。改成浮层换来两件事：
+    /// 高度还给图片；可读性从「压在一块纯色留白上」换成「压在自己的一块玻璃上」——
+    /// 胶囊会把底下的照片虚化，浅色照片上白字读不清那个老问题（「海边草坡」那类）
+    /// 由材质解决，不再看任何一张图的脸色。
     ///
-    /// 它是**所有形态共用**的，所以挂在卡片外壳上而不是某一支内容的 overlay 上：
-    /// 顶栏撤掉之后，纯文本批次、加载中的卡、失败的卡假如都没有序号，整屏就一个数字都没有。
-    ///
-    /// 字号走语义档而不是固定 11pt：这是「这是第几张」唯一的可见线索，用户把字号调大时
-    /// 它必须跟着大，否则在最大辅助字号下它会相对正文缩成一粒。
-    private var indexBadge: some View {
-        Text("\(position)")
-            .font(.caption2.weight(.semibold).monospaced())
-            .foregroundStyle(isConfirmed ? Color.white : Color.primary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3.5)
-            .glassEffect(
-                isConfirmed ? .regular.tint(Color.accentColor) : .regular,
-                in: .capsule
-            )
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+    /// 左对齐而不是居中：数字是「我在第几张」的唯一线索，它的横坐标必须固定。
+    /// 居中的胶囊宽度随名称长短变，数字会跟着左右跑。同理数字用等宽数位——
+    /// 10 与 11 的位宽一致，滑过九宫格边界时它不会抖一下。
+    private var caption: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Text("\(position)")
+                .font(.footnote.weight(.semibold).monospacedDigit())
+                .foregroundStyle(isConfirmed ? Color.accentColor : Color.secondary)
+            if let title = displayedTitle {
+                Text("·")
+                    .font(.footnote)
+                    .foregroundStyle(.tertiary)
+                Text(title)
+                    .font(.footnote)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        // 材质是这张卡唯一为可读性付的钱：文字永远落在玻璃上，不落在照片的任意一种颜色上。
+        .glassEffect(.regular, in: .capsule)
+        .padding(.leading, 20)
+        // 浮层要离卡片底边留一口气，并且让开 Home 指示条。
+        .padding(.bottom, captionBottomPadding)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
-    /// 文件名压在图片下沿，不占布局。只有图片状态才有意义——文本卡的正文本身就是内容，
-    /// 再叠一个名称属于重复信息；失败卡自己已经把名称说清楚了。
+    /// 胶囊底边离卡片底边的距离：安全区（Home 指示条）之上再浮起来一点。
     ///
-    /// 名字下面**不铺任何底色**：这里原本压着一道黑色渐隐，为的是保证白字在任何照片上都读得清。
-    /// 但卡片本身已经是玻璃材质，再叠一层黑就是在这张卡上又贴了一块不属于它的颜色——
-    /// 图片自己的颜色被压暗了一条，而这层东西对「这是哪一张」没有任何贡献。
-    /// 代价是亮部照片上白字会偏弱，这一点接受，不再用假底色去补。
-    private func nameCaption(_ title: String) -> some View {
-        Text(title)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.white)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10)
-            .padding(.bottom, 8)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+    /// 没有指示条的机型（inset 为 0）也留一点，否则胶囊贴到屏幕边上。
+    private var captionBottomPadding: CGFloat {
+        max(bottomInset, 12) + Self.captionGap
+    }
+
+    /// 名称在这条信息里的去留。
+    ///
+    /// 文本卡片的正文本身就是内容：调用方把同一句话又当名称传一遍时（很容易发生），
+    /// 底下再重复一次属于噪音。出现与正文不一致的名称时才显示——那时它是**标签**，
+    /// 是调用方补充的、正文里没有的信息。
+    private var displayedTitle: String? {
+        guard let title = candidate.title else { return nil }
+        guard candidate.isText else { return title }
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBody = candidate.rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedTitle == trimmedBody ? nil : title
     }
 
     // MARK: 内容
@@ -159,13 +227,13 @@ struct CardView: View {
                 Image(decorative: image.cgImage, scale: 1, orientation: .up)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    // 名称贴在图片自己的下沿：竖图上下有留白时，它跟着图而不是飘在留白里。
-                    // 序号不在这里——它挂在卡片外壳上，所有形态共用同一个锚点。
-                    .overlay(alignment: .bottom) {
-                        if let title = candidate.title {
-                            nameCaption(title)
-                        }
-                    }
+                    // 居中：默认对齐就是 center，这里不再写 alignment。
+                    //
+                    // padding 加在 frame **外面**：它缩的是「可以用来放图的盒子」，
+                    // 于是图片在盒子里居中，盒子就是从上边到下边那一段。
+                    // 加在里面（先 padding 再 frame）等于什么都没做——frame 已经是无限大。
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.top, Self.contentTopInset)
 
             case .idle, .loading:
                 loadingPlate
@@ -199,18 +267,23 @@ struct CardView: View {
                     .font(.body)
                     .foregroundStyle(.primary)
                     .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    // 和图片同一条基线：正文底对齐到内容区的下沿。
+                    // 短文本因此读起来像这张卡的主体，而不是漂在屏幕中间的一段话。
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                     .padding(.horizontal, 24)
-                    // 上边距比左右大：左上角压着序号胶囊，正文从它下面开始。
-                    // 这个值随字号缩放（见 `textTopInset`），所以不会在最大辅助字号下撞上胶囊。
-                    .padding(.top, textTopInset)
-                    // 按行截断：底边渐隐是唯一能让「还有下文」看得出来、又不引入滚动的处理。
+                    .padding(.top, Self.contentTopInset)
+                    // 文本卡是唯一需要给浮层让位的：信息条不占布局了，正文若一路铺到卡片底，
+                    // 最后两行就会被胶囊压住。让的正是「胶囊 + 它底下的安全区 + 一口气」。
+                    .padding(.bottom, captionBottomPadding + Self.captionHeight + 16)
+                    // 底对齐的代价是**溢出发生在上方**：超长文本的头部会被切掉。
+                    // 一道顶部的淡出是唯一能让「上面还有」看得出来、又不引入滚动的处理。
+                    // 文本没溢出时这块区域是空的，淡出看不见。
                     .mask(
                         LinearGradient(
                             stops: [
-                                .init(color: .black, location: 0),
-                                .init(color: .black, location: 0.88),
-                                .init(color: .clear, location: 1)
+                                .init(color: .clear, location: 0),
+                                .init(color: .black, location: 0.08),
+                                .init(color: .black, location: 1)
                             ],
                             startPoint: .top,
                             endPoint: .bottom
