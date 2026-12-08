@@ -43,6 +43,14 @@ private func entrySize(body: Int, mime: String) -> Int {
 @Suite("磁盘缓存")
 struct DiskImageCacheTests {
 
+    @Test("预算就是 500MB，写死在一个地方而非常量各处自算")
+    func budgetIsDeclaredOnce() {
+        #expect(DiskCacheBudget.standardBytes == 500 * 1024 * 1024)
+        // 与内存层的 90MB 是两个量纲，不该被谁顺手改齐。
+        #expect(ImageCacheBudget.standardBytes == 90 * 1024 * 1024)
+        #expect(ImageCacheBudget.standard.countLimit == 64)
+    }
+
     @Test("新实例从同一目录读回上一个实例写的条目")
     func survivesAcrossInstances() async {
         let root = makeTemporaryRoot()
