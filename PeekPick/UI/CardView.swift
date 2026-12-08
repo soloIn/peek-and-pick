@@ -17,6 +17,12 @@ struct CardView: View {
 
     private static let cornerRadius: CGFloat = 24
 
+    /// 正文要避开左上角那枚序号胶囊。
+    ///
+    /// 跟着字号一起放大，不写死：固定值在小字号下白留一段、在最大辅助字号下又不够高
+    /// （胶囊本身会随 `.caption2` 长大），两头都会撞在一起。
+    @ScaledMetric(relativeTo: .caption2) private var textTopInset: CGFloat = 46
+
     let candidate: PreviewCandidate
     /// 1-based，全会话序号。
     let position: Int
@@ -41,6 +47,14 @@ struct CardView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipShape(.rect(cornerRadius: Self.cornerRadius, style: .continuous))
         .glassEffect(.regular, in: .rect(cornerRadius: Self.cornerRadius, style: .continuous))
+        // 序号锚在**卡片**左上角，不跟图片走。
+        //
+        // 它一度只挂在图片自身的 overlay 上：图是 aspectFit，所以竖图时它贴着图顶、
+        // 横图时又跑到更高的位置——左右滑一趟，同一个数字在同屏里上下跳。现在所有形态
+        // （图片、文本、加载中、失败）共用这一个锚点，位置固定，跨越比例也不动。
+        .overlay(alignment: .topLeading) {
+            indexBadge.padding(12)
+        }
         // 常态不另画边：玻璃自带的那一圈边缘就是卡片的轮廓，再叠一条只会让它变成
         // 「一个带描边的框」。浅色下玻璃边界偏弱是材质本身的性质，不该用一条假边去补。
         .overlay {
@@ -89,14 +103,19 @@ struct CardView: View {
 
     // MARK: 贴卡的两件东西
 
-    /// 序号悬浮在图片左上角，跟着图走。
+    /// 序号悬浮在卡片左上角。
     ///
     /// 它一度被搬到顶栏右上（那里写成「3 / 12」），理由是同一件事不该说两遍。现在顶栏整条撤掉了——
-    /// 系统在快捷指令运行时会在屏幕最上面画自己的一条，我们只能让开——于是这个数回到卡片上：
-    /// 只有贴在图上，它才和「这是哪一张」直接相关；飘在屏幕边缘时，它只是一串和卡片对不上的字符。
+    /// 系统在快捷指令运行时会在屏幕最上面画自己的一条，我们只能让开——于是这个数回到卡片上。
+    ///
+    /// 它是**所有形态共用**的，所以挂在卡片外壳上而不是某一支内容的 overlay 上：
+    /// 顶栏撤掉之后，纯文本批次、加载中的卡、失败的卡假如都没有序号，整屏就一个数字都没有。
+    ///
+    /// 字号走语义档而不是固定 11pt：这是「这是第几张」唯一的可见线索，用户把字号调大时
+    /// 它必须跟着大，否则在最大辅助字号下它会相对正文缩成一粒。
     private var indexBadge: some View {
         Text("\(position)")
-            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .font(.caption2.weight(.semibold).monospaced())
             .foregroundStyle(isConfirmed ? Color.white : Color.primary)
             .padding(.horizontal, 8)
             .padding(.vertical, 3.5)
@@ -104,6 +123,7 @@ struct CardView: View {
                 isConfirmed ? .regular.tint(Color.accentColor) : .regular,
                 in: .capsule
             )
+            .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
 
@@ -139,11 +159,8 @@ struct CardView: View {
                 Image(decorative: image.cgImage, scale: 1, orientation: .up)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    // overlay 贴在图片自己的边界上，不是卡片边界——名称和序号都跟着图走，
-                    // 竖图上下有留白时它们也不会飘到留白里。
-                    .overlay(alignment: .topLeading) {
-                        indexBadge.padding(8)
-                    }
+                    // 名称贴在图片自己的下沿：竖图上下有留白时，它跟着图而不是飘在留白里。
+                    // 序号不在这里——它挂在卡片外壳上，所有形态共用同一个锚点。
                     .overlay(alignment: .bottom) {
                         if let title = candidate.title {
                             nameCaption(title)
@@ -184,9 +201,9 @@ struct CardView: View {
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(.horizontal, 24)
-                    // 上边距和左右同一个值：以前这里是 56，为的是让开左上角的序号徽标；
-                    // 徽标去掉之后，正文可以从卡片内侧的常规留白开始。
-                    .padding(.top, 24)
+                    // 上边距比左右大：左上角压着序号胶囊，正文从它下面开始。
+                    // 这个值随字号缩放（见 `textTopInset`），所以不会在最大辅助字号下撞上胶囊。
+                    .padding(.top, textTopInset)
                     // 按行截断：底边渐隐是唯一能让「还有下文」看得出来、又不引入滚动的处理。
                     .mask(
                         LinearGradient(

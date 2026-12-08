@@ -126,9 +126,11 @@ final class SessionStore: ObservableObject {
 
     /// 收尾时长。与动画本身对齐，只多 10ms 收个尾。
     ///
-    /// 这个数不是随便定的：动画是 220ms 的收缩淡出，空态在 `presented` 变 nil 之后才开始淡入。
-    /// 上一版留了 140ms 余量（360ms），录屏逐帧看下来就是——卡片已经没了，空态还没来，
-    /// 中间整整两帧纯黑。那不是「留白」，是画面断了一下。对齐之后两段接上，中间不留黑场。
+    /// 这个数不是随便定的：动画是 220ms 的收缩淡出，多留的 10ms 只为盖住最后一帧。
+    /// 上一版是 360ms（220 + 140 余量），那是按「卡片淡完、空态才自己淡入」的旧顺序定的——
+    /// 录屏逐帧量下来，卡片已经没了、空态还没来，中间整整 6 帧纯黑。现在空态改成底片、
+    /// 一直铺在底下，卡片的淡出就是空态的显现，两段之间不再有接缝，那 140ms 也就没有
+    /// 存在的理由了。
     /// 可注入是为了让单测不必真的等这么久。
     var dismissalDuration: Duration = .milliseconds(230)
 
@@ -137,19 +139,6 @@ final class SessionStore: ObservableObject {
     @Published private(set) var settledNote: String?
 
     private var dismissalTask: Task<Void, Never>?
-
-    #if DEBUG
-    /// 让这一条表走「终态后立刻腾空」的实验分支（见 `SystemExitProbe`）。
-    ///
-    /// 做成实例上的覆盖而不是直读全局开关：测试是并行跑的，一条表打开全局开关，
-    /// 别的表会跟着走进实验分支，于是它们断言的退场与收尾话全都消失。
-    /// `nil` = 跟随持久开关（真机走的就是这条路）。
-    var systemExitProbeOverride: Bool?
-
-    private var systemExitProbeIsOn: Bool {
-        systemExitProbeOverride ?? SystemExitProbe.isEnabled
-    }
-    #endif
 
     /// 前台无交互多久收口。KTD11：不抄 mac 的 600 秒——它必须短于 `perform()` 的实际预算。
     ///
@@ -178,10 +167,6 @@ final class SessionStore: ObservableObject {
     /// 装会话。**必须在请求转入前台之前调用**（KTD3）：根视图在前台上台那一刻就会求值，
     /// 会话晚一步进表，首帧就必然先闪一下空态。
     func install(_ request: BatchRequest) -> InstallResult {
-        #if DEBUG
-        // 新一轮调用进来 = 调用方还在等我们，上一轮的「有没有被系统接管」不再成立。
-        if systemExitProbeIsOn { SystemExitProbe.noteNewRound() }
-        #endif
         // 每次调用都留一条：真机上「被打断」到底是新调用没来、还是来了又退出，
         // 只能靠 install 与 settle 的配对看出缺口。
         PickerLog.logger(.session).notice(
@@ -388,10 +373,6 @@ final class SessionStore: ObservableObject {
     /// App 转入后台即收口（R2a）。挂起的进程里定时器不会推进，等它没有意义。
     func applicationDidEnterBackground() {
         PickerLog.logger(.session).notice("scene background -> settle")
-        #if DEBUG
-        // 先于收口调：探针要的是「转后台这个事实」，跟收口有没有找到会话无关。
-        if systemExitProbeIsOn { SystemExitProbe.noteBackgrounded() }
-        #endif
         isForegroundActive = false
         // 等下一批时退到后台：调用方那一侧多半已经断了，留着会话就是养一个僵尸选择器。
         // 这一路不排交还——用户已经自己离开，再打开快捷指令就是替用户做主了。
@@ -497,7 +478,7 @@ final class SessionStore: ObservableObject {
         if removeSession {
             sessions.removeValue(forKey: session.key)
             // 屏幕已经不在人眼前（退到后台才收的口）：动画没有观众，只会让下一轮
-            // 多等半秒，所以直接交回空态。
+            // 多等 230ms，所以直接交回空态。
             if isForegroundActive {
                 beginDismissal(outcome)
             } else {
@@ -531,6 +512,20 @@ final class SessionStore: ObservableObject {
             presented = nil
             stopInactivityTimer()
             return
+        }
+        // 新一轮上台，上一轮那句「已交回…」到这一刻必须下台。
+        //
+        // 只在视图真被**另一个会话**接管的这一刻清，不在 `install` 开头清：后者会先让
+        // 空态从「办完了」闪回「怎么用」，一帧之后再被选择器盖住，起手就是一次跳动。
+        // 也不在每次 `present` 都清：收尾的 230ms 里滚动落定仍可能报一次 `updateFocus`，
+        // 同一个会话重入不该把底片撤掉——那正是当年那 6 帧纯黑回来的方式。
+        //
+        // 不清的后果不是「多留一句话」：`RootView` 用 `settledNote != nil` 判断空态
+        // 该不该在，于是整套收尾层（含「打开快捷指令」按钮）会一直垫在新会话底下——
+        // 视觉上被盖住，但无障碍树两层都在，读屏会先读到一句假的「已交回」，
+        // 还能聚焦并激活那个幽灵出口。
+        if presented?.sessionKey != session.key {
+            settledNote = nil
         }
         presented = Presented(
             sessionKey: session.key,
@@ -566,22 +561,8 @@ final class SessionStore: ObservableObject {
     /// 把离开这一下还给手势，把「这件事办完了」交给退场动画和屏幕上那一句话。
     ///
     /// 屏幕不立刻交回空态，是因为视图还在才有东西可以动——结果早已交给调用方，
-    /// 这半秒只属于界面。
+    /// 这 230ms 只属于界面。
     private func beginDismissal(_ outcome: PickOutcome) {
-        #if DEBUG
-        // 实验分支（`-exitProbeSystem`）：不画动画、不留话，屏幕立刻腾空。
-        // 只有我们一个像素都不占，「系统会不会接管」才测得出来——留着收尾卡，
-        // 测到的永远是这张卡，不是系统。
-        if systemExitProbeIsOn {
-            settledNote = "探针：屏幕已腾空，等系统 2 秒…"
-            present(nil)
-            // 判定写在屏幕上：侧载的包没法看 Console，结论只能拿在手上读。
-            SystemExitProbe.arm { [weak self] verdict in
-                self?.settledNote = SystemExitProbe.displayText(for: verdict)
-            }
-            return
-        }
-        #endif
         dismissalTask?.cancel()
         let kind = Dismissal(outcome: outcome)
         dismissal = kind

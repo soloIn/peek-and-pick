@@ -105,13 +105,15 @@ final class PeekPickUITests: XCTestCase {
         )
     }
 
-    /// 探针模式（`-exitProbeSystem`）是拿去真机做实验的，屏幕上必须真的出现读数：
-    /// 侧载的包没有 Console 可看，这一行字就是那条实验唯一的输出。
-    /// 所以这里按「2 秒窗口走完」的原文断言，改文案或改窗口都该让这条红。
+    /// 终态之后屏幕真的交回空态：选择器消失、留下收尾话与显式出口。
+    ///
+    /// 三件事一起断，是因为它们各自都可能单独坏掉而界面看起来还行：选择器不撤就是僵尸，
+    /// 收尾话不写就不知道刚才成没成，出口不画就只剩一个上滑手势——而 R12 要的正是
+    /// 「不跳转任何 App，但给一个去快捷指令的出口」。
     @MainActor
-    func testProbeModeShowsVerdictOnScreen() {
+    func testPickHandsScreenBackToEmptyState() {
         let app = XCUIApplication()
-        app.launchArguments = ["-uiTestSeed", "-exitProbeSystem"]
+        app.launchArguments = ["-uiTestSeed"]
         app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20))
 
@@ -120,16 +122,16 @@ final class PeekPickUITests: XCTestCase {
         card.tap()
         card.tap()
 
-        // 读数是判定，不是那句「已交回」——收尾话属于产品行为，实验里要它消失。
-        let verdict = app.staticTexts
-            .matching(NSPredicate(format: "label CONTAINS %@", "没被收走"))
-            .firstMatch
-        XCTAssertTrue(verdict.waitForExistence(timeout: 15), "探针应当把判定写到屏幕上")
-        XCTAssertFalse(
+        XCTAssertTrue(
             app.staticTexts
                 .matching(NSPredicate(format: "label CONTAINS %@", "已交回"))
-                .firstMatch.exists,
-            "探针模式下不该出现收尾话"
+                .firstMatch
+                .waitForExistence(timeout: 15),
+            "收尾话应当出现"
+        )
+        XCTAssertTrue(
+            app.buttons["打开快捷指令"].waitForExistence(timeout: 5),
+            "收尾态要有显式出口"
         )
         XCTAssertFalse(app.scrollViews["候选项"].exists, "终态之后选择器不该还在")
     }

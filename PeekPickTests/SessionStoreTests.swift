@@ -328,49 +328,26 @@ struct SessionStoreTests {
         await waitUntil { store.presented == nil }
     }
 
-    /// 实验分支：终态之后屏幕立刻腾空、不画退场、只留一行读数。
+    /// 收尾话属于上一轮：新会话上台那一刻它必须下台。
     ///
-    /// 这一条钉的不是产品行为，是实验本身成立的条件——留着收尾卡或半秒动画，
-    /// 测到的就永远是我们的界面，而不是「系统会不会把前台还回去」。
-    /// 三条判定也一并走完：一条永远不出现的结论，等于没做实验。
-    /// 两段断言必须挤在同一条表里：探针的结果是进程级的，拆成两条并行跑会互相作废。
-    @Test("探针模式：终态后立刻腾空，三条判定都接得上")
-    func probeReleasesScreenImmediately() async {
-        SystemExitProbe.waitTimeout = .milliseconds(40)
-        defer {
-            SystemExitProbe.waitTimeout = .seconds(2)
-            SystemExitProbe.reset()
-        }
+    /// 这句话有没有人清，决定的不只是「读屏多念一句」——`RootView` 用
+    /// `settledNote != nil` 判断底片该不该在，留着它，整套收尾层（含「打开快捷指令」
+    /// 按钮）会一直垫在新会话底下，读屏能聚焦并激活一个看不见的出口。
+    @Test("新一轮上台时，上一轮的收尾话必须清掉")
+    func newRoundClearsSettledNote() async {
         let store = SessionStore()
-        store.systemExitProbeOverride = true
-        // 若错走了退场分支，这个时长会把测试拖住，断言也就不可能成立。
-        store.dismissalDuration = .seconds(5)
+        store.dismissalDuration = .milliseconds(20)
         store.applicationDidBecomeActive()
         _ = store.install(request(count: 3))
 
         #expect(store.pick(candidateIndex: 1))
-        #expect(store.presented == nil, "探针模式下屏幕立刻腾空")
-        #expect(store.dismissal == nil, "不画退场动画")
-        // 收尾话不再出现——它属于产品行为，会把「系统接管了没有」这个问题盖住。
-        // 留下的只有一行实验读数。
-        #expect(store.settledNote?.hasPrefix("探针") == true, "只留一行实验读数")
-        #expect(store.settledNote?.contains("已交回") == false, "不留收尾话")
+        await waitUntil { store.presented == nil }
+        #expect(store.settledNote == "已交回选择结果")
 
-        // 这条表里没人接手（模拟器没有调用方），所以等到的是「没接管」。
-        await waitUntil { SystemExitProbe.lastVerdict != nil }
-        #expect(SystemExitProbe.lastVerdict == "systemDidNotTakeOver")
-        // 判定要真的落到屏幕上：侧载的包看不了 Console，这是唯一的读法。
-        #expect(store.settledNote == SystemExitProbe.displayText(for: "systemDidNotTakeOver"))
-
-        // 另外两条判定分别挂在前后台与新一轮调用上。接不上，真机上系统明明把我们
-        // 收走了，日志也会说「没接管」——结论就会反着读。
-        SystemExitProbe.arm()
-        store.applicationDidEnterBackground()
-        #expect(SystemExitProbe.lastVerdict == "systemTookOver")
-
-        SystemExitProbe.arm()
-        SystemExitProbe.noteNewRound()
-        #expect(SystemExitProbe.lastVerdict == "systemReused")
+        // 下一轮调用到来：屏幕归新的选择器，那句话不能跟着过来。
+        _ = store.install(request(count: 2))
+        #expect(store.presented != nil)
+        #expect(store.settledNote == nil, "上一轮的收尾话不该挂在新会话底下")
     }
 
     @Test("「需要下一批」不退场：用户还站在这一批图的末尾")
