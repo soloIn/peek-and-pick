@@ -19,8 +19,13 @@ private actor SilentFetcher: ImageFetching {
 struct RootStateTests {
 
     private func request(count: Int, hasMore: Bool = false) -> SessionStore.BatchRequest {
-        SessionStore.BatchRequest(
-            candidates: CandidateBatch.build(rawItems: (0..<count).map { "https://example.com/\($0 + 1).jpg" }),
+        // 标识与候选项一一对应：缺了它加载器会停在 idle，测出来的「请求数」全是零。
+        let items = (0..<count).map { "https://example.com/\($0 + 1).jpg" }
+        return SessionStore.BatchRequest(
+            candidates: CandidateBatch.build(
+                rawItems: items,
+                cacheIdentities: items.map { "key:\($0)" }
+            ),
             sessionIdentifier: "",
             hasMore: hasMore,
             title: nil
@@ -87,7 +92,10 @@ struct RootStateTests {
     func loaderResetsOnSettlement() async {
         let fetcher = SilentFetcher()
         let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
-        let candidates = CandidateBatch.build(rawItems: ["https://example.com/1.jpg"])
+        let candidates = CandidateBatch.build(
+            rawItems: ["https://example.com/1.jpg"],
+            cacheIdentities: ["key:1"]
+        )
 
         loader.load(index: 0, candidate: candidates[0])
         loader.reset()

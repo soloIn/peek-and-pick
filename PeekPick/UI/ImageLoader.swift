@@ -688,6 +688,15 @@ final class ImageLoader: ObservableObject {
             return
         }
         guard state(for: index) != .loading else { return }
+        // 没有缓存身份就取不了图。正常路径不可达——`SessionStore.install` 已经把长度不齐的批次
+        // 整批拒绝了；走到这里是有人绕过意图直接装了一批候选，此时宁可不取，也不拿地址顶身份。
+        guard let identity = candidate.cacheIdentity else {
+            PickerLog.logger(.image).notice(
+                "candidate \(index, privacy: .public) has no cache identity; skipped"
+            )
+            states[index] = .idle
+            return
+        }
 
         tasks[index]?.cancel()
         let generation = (generations[index] ?? 0) + 1
@@ -697,7 +706,7 @@ final class ImageLoader: ObservableObject {
         let pixel = max(targetPixel, 1)
         tasks[index] = Task(priority: priority) { [weak self] in
             guard let self else { return }
-            await self.run(index: index, url: url, targetPixel: pixel, generation: generation)
+            await self.run(index: index, url: url, identity: identity, targetPixel: pixel, generation: generation)
         }
     }
 
@@ -705,8 +714,8 @@ final class ImageLoader: ObservableObject {
     ///
     /// 非图片走到两段：先落成 `.nonImage`（卡片立刻有内容，显示 MIME 与名称），
     /// 缩略图后到再换成 `.image`。这类卡片不计入首屏时延预算（U6）。
-    private func run(index: Int, url: URL, targetPixel: Int, generation: Int) async {
-        let outcome = await pipeline.image(for: url, targetPixel: targetPixel)
+    private func run(index: Int, url: URL, identity: String, targetPixel: Int, generation: Int) async {
+        let outcome = await pipeline.image(for: url, identity: identity, targetPixel: targetPixel)
         guard !Task.isCancelled else { return }
         apply(outcome, index: index, generation: generation)
 

@@ -18,13 +18,26 @@ public struct PreviewCandidate: Sendable, Hashable, Identifiable {
     public let title: String?
     /// 透传标识。缺失或空白时回退为候选项原文（R5）。
     public let passthroughID: String
+    /// 缓存标识。只用于判定本地缓存是否命中，绝不随结果回传（R1、R3）。
+    ///
+    /// 这里留成可选，是因为按位置装配的长度不齐要在 `SessionStore.install` 一次性拒绝整批（R15），
+    /// 而不是在这里逐项静默丢弃。缺了标识的候选项不进管线。
+    public let cacheIdentity: String?
 
-    public init(id: Int, rawValue: String, kind: Kind, title: String?, passthroughID: String) {
+    public init(
+        id: Int,
+        rawValue: String,
+        kind: Kind,
+        title: String?,
+        passthroughID: String,
+        cacheIdentity: String?
+    ) {
         self.id = id
         self.rawValue = rawValue
         self.kind = kind
         self.title = title
         self.passthroughID = passthroughID
+        self.cacheIdentity = cacheIdentity
     }
 
     public var remoteURL: URL? {
@@ -39,7 +52,14 @@ public struct PreviewCandidate: Sendable, Hashable, Identifiable {
 
     /// 追加批次时重编序号。会话表掌握全会话的累计数，批次自带的是局部的。
     public func rebased(to newID: Int) -> PreviewCandidate {
-        PreviewCandidate(id: newID, rawValue: rawValue, kind: kind, title: title, passthroughID: passthroughID)
+        PreviewCandidate(
+            id: newID,
+            rawValue: rawValue,
+            kind: kind,
+            title: title,
+            passthroughID: passthroughID,
+            cacheIdentity: cacheIdentity
+        )
     }
 
     /// 分类规则：含任何空白字符即判文本；否则要能解析成 http/https URL 且通过安全校验。
@@ -73,12 +93,13 @@ public struct PreviewCandidate: Sendable, Hashable, Identifiable {
 
 public enum CandidateBatch {
 
-    /// 名称、透传标识与候选项按位置一对一；短于候选列表就视为缺失，长于则多余部分忽略。
-    /// 不因长度不齐而整体失败（R5、U4）。
+    /// 名称、透传标识、缓存标识与候选项按位置一对一；短于候选列表就视为缺失，长于则多余部分忽略。
+    /// 不因长度不齐而整体失败（R5、U4）；长度不齐要在台上之前就被拒绝（R15）。
     public static func build(
         rawItems: [String],
         titles: [String] = [],
         passthroughIDs: [String] = [],
+        cacheIdentities: [String] = [],
         startingOrdinal: Int = 1,
         policy: URLSafetyPolicy = .default
     ) -> [PreviewCandidate] {
@@ -90,7 +111,8 @@ public enum CandidateBatch {
                 rawValue: raw,
                 kind: PreviewCandidate.classify(raw, policy: policy),
                 title: title,
-                passthroughID: PreviewCandidate.normalizedPassthrough(declaredPassthrough, fallback: raw)
+                passthroughID: PreviewCandidate.normalizedPassthrough(declaredPassthrough, fallback: raw),
+                cacheIdentity: offset < cacheIdentities.count ? cacheIdentities[offset] : nil
             )
         }
     }

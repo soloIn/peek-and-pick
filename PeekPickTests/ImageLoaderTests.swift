@@ -115,7 +115,8 @@ private func makeImage(_ width: Int, _ height: Int) -> DecodedImage {
 }
 
 private func makeCandidates(_ items: [String]) -> [PreviewCandidate] {
-    CandidateBatch.build(rawItems: items)
+    // 每个候选项都得带缓存标识：缺了它 `load` 会停在 `.idle`，整条状态机就测不到。
+    CandidateBatch.build(rawItems: items, cacheIdentities: items.map { "key:\($0)" })
 }
 
 private let imageItems = (0..<5).map { "https://example.com/\($0).jpg" }
@@ -220,6 +221,21 @@ struct ImageLoaderTests {
         let count = await fetcher.requestCount
         #expect(count == 0)
         #expect(loader.state(for: 0) == .idle)
+    }
+
+    @Test("没有缓存标识的候选不进管线，也不产生请求")
+    func candidateWithoutIdentityIsSkipped() async {
+        let fetcher = ScriptedFetcher([.image(makeImage(300, 300))])
+        let loader = ImageLoader(fetcher: fetcher, thumbnails: nil)
+        // 直接造一批不带标识的候选：正常路径由 `SessionStore` 整批拒绝，这里验的是兜底那一层。
+        let candidates = CandidateBatch.build(rawItems: ["https://example.com/a.jpg"])
+
+        loader.load(index: 0, candidate: candidates[0])
+        try? await Task.sleep(for: .milliseconds(20))
+
+        #expect(loader.state(for: 0) == .idle, "没有身份就停在 idle，不留下一个转不完的骨架")
+        let count = await fetcher.requestCount
+        #expect(count == 0, "没有身份也不该拿下载地址顶上去")
     }
 
     @Test("非图片候选先落成文字卡，缩略图后到再换成图")

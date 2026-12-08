@@ -134,6 +134,32 @@ struct CandidateMetadataTests {
         let candidates = CandidateBatch.build(rawItems: ["原文"], passthroughIDs: ["  "])
         #expect(candidates[0].passthroughID == "原文")
     }
+
+    @Test("缓存标识按位置装配，短的那部分留空而不是顶上别的字段")
+    func cacheIdentitiesAlignByPosition() {
+        let items = ["https://example.com/1.jpg", "https://example.com/2.jpg", "https://example.com/3.jpg"]
+        let candidates = CandidateBatch.build(rawItems: items, cacheIdentities: ["c1", "c2"])
+        #expect(candidates[0].cacheIdentity == "c1")
+        #expect(candidates[1].cacheIdentity == "c2")
+        // 缺的那条不回退成地址、也不借用透传标识：长度不齐要整批拒绝（R15），
+        // 这里只负责如实留空，让下一步看得见它缺。
+        #expect(candidates[2].cacheIdentity == nil)
+    }
+
+    @Test("重编序号之后缓存标识不丢")
+    func rebasingKeepsCacheIdentity() {
+        let candidate = CandidateBatch.build(
+            rawItems: ["https://example.com/1.jpg"],
+            titles: ["壁纸"],
+            passthroughIDs: ["id-1"],
+            cacheIdentities: ["c1"]
+        ).first!
+        let rebased = candidate.rebased(to: 13)
+        #expect(rebased.id == 13)
+        #expect(rebased.cacheIdentity == "c1")
+        #expect(rebased.passthroughID == "id-1")
+        #expect(rebased.title == "壁纸")
+    }
 }
 
 @Suite("位置与朗读标签")

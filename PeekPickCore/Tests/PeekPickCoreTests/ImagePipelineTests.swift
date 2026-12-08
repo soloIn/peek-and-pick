@@ -359,10 +359,10 @@ struct ImagePipelineTests {
         let fetcher = ScriptedFetcher([.image(image)])
         let (pipeline, cache) = makePipeline(fetcher: fetcher)
 
-        let outcome = await pipeline.image(for: sampleURL, targetPixel: 300)
+        let outcome = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
         #expect(outcome.asImage?.pixelWidth == 300)
 
-        let cached = await cache.image(forKey: ImageCacheKey(url: sampleURL, targetPixel: 300))
+        let cached = await cache.image(forKey: ImageCacheKey(identity: "content-1", targetPixel: 300))
         #expect(cached != nil)
         let count = await cache.count
         #expect(count == 1)
@@ -376,7 +376,7 @@ struct ImagePipelineTests {
         let clock = RecordingClock()
         let (pipeline, cache) = makePipeline(fetcher: fetcher, clock: clock)
 
-        let outcome = await pipeline.image(for: sampleURL, targetPixel: 300)
+        let outcome = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
         #expect(outcome.asFailure == .notFound)
 
         let requests = await fetcher.requestCount
@@ -401,7 +401,7 @@ struct ImagePipelineTests {
         let clock = RecordingClock()
         let (pipeline, _) = makePipeline(fetcher: fetcher, clock: clock)
 
-        let outcome = await pipeline.image(for: sampleURL, targetPixel: 300)
+        let outcome = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
         #expect(outcome.asFailure == failure)
 
         let requests = await fetcher.requestCount
@@ -417,10 +417,10 @@ struct ImagePipelineTests {
         let fetcher = ScriptedFetcher([.failed(.notFound), .image(image)], repeatsLast: false)
         let (pipeline, _) = makePipeline(fetcher: fetcher)
 
-        let first = await pipeline.image(for: sampleURL, targetPixel: 300)
+        let first = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
         #expect(first.asFailure == .notFound)
 
-        let second = await pipeline.image(for: sampleURL, targetPixel: 300)
+        let second = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
         #expect(second.asImage != nil)
 
         let requests = await fetcher.requestCount
@@ -433,7 +433,7 @@ struct ImagePipelineTests {
         let fetcher = ScriptedFetcher([.nonImage(payload: payload, mime: "video/mp4")])
         let (pipeline, cache) = makePipeline(fetcher: fetcher)
 
-        let outcome = await pipeline.image(for: sampleURL, targetPixel: 300)
+        let outcome = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
         let nonImage = try! #require(outcome.asNonImage)
         #expect(nonImage.payload == payload)
         #expect(nonImage.mime == "video/mp4")
@@ -450,8 +450,8 @@ struct ImagePipelineTests {
         let fetcher = GatedFetcher(gate: gate, outcome: .image(image))
         let (pipeline, _) = makePipeline(fetcher: fetcher)
 
-        let first = Task { await pipeline.image(for: sampleURL, targetPixel: 300) }
-        let second = Task { await pipeline.image(for: sampleURL, targetPixel: 300) }
+        let first = Task { await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300) }
+        let second = Task { await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300) }
 
         await gate.waitUntilStarted()
         // 给第二个调用方留出进入管线的机会，再放行——否则测到的可能是「缓存命中」而不是「去重」。
@@ -473,8 +473,8 @@ struct ImagePipelineTests {
         let fetcher = ScriptedFetcher([.image(image)])
         let (pipeline, _) = makePipeline(fetcher: fetcher)
 
-        _ = await pipeline.image(for: sampleURL, targetPixel: 300)
-        let again = await pipeline.image(for: sampleURL, targetPixel: 300)
+        _ = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
+        let again = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
         #expect(again.asImage != nil)
 
         let requests = await fetcher.requestCount
@@ -489,7 +489,7 @@ struct ImagePipelineTests {
         let fetcher = GatedFetcher(gate: gate, outcome: .image(image))
         let (pipeline, _) = makePipeline(fetcher: fetcher)
 
-        let task = Task { await pipeline.image(for: sampleURL, targetPixel: 300) }
+        let task = Task { await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300) }
         await gate.waitUntilStarted()
         task.cancel()
         await gate.release()
@@ -497,7 +497,7 @@ struct ImagePipelineTests {
         let outcome = await task.value
         #expect(outcome.isCancelled)
         // 顺序的验收：取消发生在「已写缓存」之后，所以图不该白白丢掉。
-        let cached = await pipeline.cachedImage(for: sampleURL, targetPixel: 300)
+        let cached = await pipeline.cachedImage(for: "content-1", targetPixel: 300)
         #expect(cached != nil)
     }
 
@@ -514,7 +514,7 @@ struct ImagePipelineTests {
         let fetcher = CancellableFetcher(gate: gate, spy: spy, outcome: .failed(.notFound))
         let (pipeline, _) = makePipeline(fetcher: fetcher)
 
-        let task = Task { await pipeline.image(for: sampleURL, targetPixel: 300) }
+        let task = Task { await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300) }
         await gate.waitUntilStarted()
         task.cancel()
         _ = await task.value
@@ -532,8 +532,8 @@ struct ImagePipelineTests {
         let fetcher = CancellableFetcher(gate: gate, spy: spy, outcome: .image(image))
         let (pipeline, _) = makePipeline(fetcher: fetcher)
 
-        let first = Task { await pipeline.image(for: sampleURL, targetPixel: 300) }
-        let second = Task { await pipeline.image(for: sampleURL, targetPixel: 300) }
+        let first = Task { await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300) }
+        let second = Task { await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300) }
         await gate.waitUntilStarted()
         // 两个都挂上等待再取消，否则「只剩一个等待方」的时机不确定。
         #expect(await eventually { await pipeline.waiterCount == 2 })
@@ -548,24 +548,62 @@ struct ImagePipelineTests {
         #expect((await first.value).isCancelled, "被取消的那一方仍应拿到「已取消」")
     }
 
-    @Test("同一 URL 的不同目标像素是两份缓存，各请求一次")
+    @Test("同一缓存标识在不同目标像素下是两份缓存，各请求一次")
     func differentTargetPixelsAreSeparateEntries() async {
         let image = makeDecodedImage(width: 200, height: 200)
         let fetcher = ScriptedFetcher([.image(image)])
         let (pipeline, _) = makePipeline(fetcher: fetcher)
 
-        _ = await pipeline.image(for: sampleURL, targetPixel: 375)
-        _ = await pipeline.image(for: sampleURL, targetPixel: 1024)
-        _ = await pipeline.image(for: sampleURL, targetPixel: 375)
+        _ = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 375)
+        _ = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 1024)
+        _ = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 375)
 
         let requests = await fetcher.requestCount
         #expect(requests == 2)
-        let small = await pipeline.cachedImage(for: sampleURL, targetPixel: 375)
-        let large = await pipeline.cachedImage(for: sampleURL, targetPixel: 1024)
+        let small = await pipeline.cachedImage(for: "content-1", targetPixel: 375)
+        let large = await pipeline.cachedImage(for: "content-1", targetPixel: 1024)
         #expect(small != nil)
         #expect(large != nil)
-        let other = await pipeline.cachedImage(for: sampleURL, targetPixel: 800)
+        let other = await pipeline.cachedImage(for: "content-1", targetPixel: 800)
         #expect(other == nil)
+    }
+
+    @Test("同一缓存标识换了下载地址：只发一次请求，两次拿到同一张图")
+    func identityOutranksDownloadURL() async {
+        let image = makeDecodedImage(width: 200, height: 200)
+        let fetcher = ScriptedFetcher([.image(image)])
+        let (pipeline, _) = makePipeline(fetcher: fetcher)
+        // 签名地址每轮都换 token，内容其实一样。身份相同就不该再取第二次。
+        let refreshed = URL(string: "https://cdn.example.com/a.jpg?token=fresh")!
+
+        let first = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
+        let second = await pipeline.image(for: refreshed, identity: "content-1", targetPixel: 300)
+
+        #expect(first.asImage != nil)
+        #expect(second.asImage?.pixelWidth == 200)
+        let requests = await fetcher.requestCount
+        #expect(requests == 1, "身份相同，换了地址也不该再取一次")
+    }
+
+    @Test("同一地址换了两份内容：各取一次，互不顶替")
+    func sameURLWithDifferentIdentitiesIsNotMerged() async {
+        let left = makeDecodedImage(width: 200, height: 200)
+        let right = makeDecodedImage(width: 300, height: 150)
+        let fetcher = ScriptedFetcher([.image(left), .image(right)], repeatsLast: false)
+        let (pipeline, _) = makePipeline(fetcher: fetcher)
+
+        let a = await pipeline.image(for: sampleURL, identity: "slot-1", targetPixel: 300)
+        let b = await pipeline.image(for: sampleURL, identity: "slot-2", targetPixel: 300)
+
+        #expect(a.asImage?.pixelWidth == 200)
+        #expect(b.asImage?.pixelWidth == 300, "地址一样不代表内容一样，合并会让后一张显示前一张")
+        let requests = await fetcher.requestCount
+        #expect(requests == 2)
+
+        let cachedA = await pipeline.cachedImage(for: "slot-1", targetPixel: 300)
+        let cachedB = await pipeline.cachedImage(for: "slot-2", targetPixel: 300)
+        #expect(cachedA?.pixelWidth == 200)
+        #expect(cachedB?.pixelWidth == 300)
     }
 
     @Test("明文 http 不被安全闸门拦下（局域网壁纸服务就靠它），失败交给传输层判定")
@@ -576,7 +614,11 @@ struct ImagePipelineTests {
         let fetcher = ScriptedFetcher([.failed(.insecureConnectionBlocked)])
         let (pipeline, _) = makePipeline(fetcher: fetcher)
 
-        let outcome = await pipeline.image(for: URL(string: "http://example.com/a.jpg")!, targetPixel: 300)
+        let outcome = await pipeline.image(
+            for: URL(string: "http://example.com/a.jpg")!,
+            identity: "content-1",
+            targetPixel: 300
+        )
         #expect(outcome.asFailure == .insecureConnectionBlocked)
         #expect(outcome.asFailure?.shortDescription == "只能用 HTTPS 地址")
 
@@ -589,7 +631,11 @@ struct ImagePipelineTests {
         let fetcher = ScriptedFetcher([.failed(.decodeFailed)])
         let (pipeline, _) = makePipeline(fetcher: fetcher)
 
-        let outcome = await pipeline.image(for: URL(string: "http://127.0.0.1/a.jpg")!, targetPixel: 300)
+        let outcome = await pipeline.image(
+            for: URL(string: "http://127.0.0.1/a.jpg")!,
+            identity: "content-1",
+            targetPixel: 300
+        )
         #expect(outcome.asFailure == .blockedByPolicy(.loopbackHost))
 
         let requests = await fetcher.requestCount
@@ -606,7 +652,7 @@ struct ImageCacheTests {
     func repeatedInsertIsNotDoubleCounted() async {
         let cache = ImageCache(costLimit: 10_000_000, countLimit: 8)
         let image = makeDecodedImage(width: 100, height: 100)
-        let key = ImageCacheKey(url: sampleURL, targetPixel: 300)
+        let key = ImageCacheKey(identity: "content-1", targetPixel: 300)
 
         await cache.insert(image, forKey: key)
         let afterFirst = await cache.totalCost
@@ -617,7 +663,7 @@ struct ImageCacheTests {
         #expect(afterSecond == image.byteCost)
 
         let other = makeDecodedImage(width: 100, height: 100)
-        await cache.insert(other, forKey: ImageCacheKey(url: sampleURL, targetPixel: 600))
+        await cache.insert(other, forKey: ImageCacheKey(identity: "content-1", targetPixel: 600))
         let afterThird = await cache.totalCost
         #expect(afterThird == image.byteCost + other.byteCost)
     }
@@ -626,7 +672,7 @@ struct ImageCacheTests {
     func evictsLeastRecentlyUsed() async {
         let image = makeDecodedImage(width: 100, height: 100)
         let cache = ImageCache(costLimit: image.byteCost * 3, countLimit: 2)
-        let keys = (0..<3).map { ImageCacheKey(url: URL(string: "https://example.com/\($0).jpg")!, targetPixel: 300) }
+        let keys = (0..<3).map { ImageCacheKey(identity: "content-\($0)", targetPixel: 300) }
 
         await cache.insert(image, forKey: keys[0])
         await cache.insert(image, forKey: keys[1])
@@ -645,7 +691,7 @@ struct ImageCacheTests {
     @Test("清空后账目归零")
     func removeAllResetsAccounting() async {
         let cache = ImageCache(costLimit: 10_000_000, countLimit: 8)
-        await cache.insert(makeDecodedImage(width: 100, height: 100), forKey: ImageCacheKey(url: sampleURL, targetPixel: 300))
+        await cache.insert(makeDecodedImage(width: 100, height: 100), forKey: ImageCacheKey(identity: "content-1", targetPixel: 300))
         await cache.removeAll()
         let total = await cache.totalCost
         let count = await cache.count

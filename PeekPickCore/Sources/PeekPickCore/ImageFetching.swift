@@ -234,13 +234,16 @@ public struct LiveBackoffClock: BackoffClock {
 
 // MARK: - 缓存
 
-/// 缓存键。目标像素是键的一部分——同一张图在 375 与 1024 下是两份不同大小的缓存。
+/// 缓存键。身份只来自调用方给的缓存标识，下载地址不参与。
+///
+/// URL 当身份等于让缓存永不命中：签名地址每次唤醒都换一批 token，而内容其实一样。
+/// 目标像素是键的一部分——同一份内容在 375 与 1024 下是两份不同大小的缓存。
 public struct ImageCacheKey: Hashable, Sendable {
-    public let url: URL
+    public let identity: String
     public let targetPixel: Int
 
-    public init(url: URL, targetPixel: Int) {
-        self.url = url
+    public init(identity: String, targetPixel: Int) {
+        self.identity = identity
         self.targetPixel = targetPixel
     }
 }
@@ -391,12 +394,14 @@ public actor ImagePipeline {
     }
 
     /// 只在缓存里找，不发请求。用来判断「重新可见时是否已经有图」。
-    public func cachedImage(for url: URL, targetPixel: Int) async -> DecodedImage? {
-        await cache.image(forKey: ImageCacheKey(url: url, targetPixel: targetPixel))
+    public func cachedImage(for identity: String, targetPixel: Int) async -> DecodedImage? {
+        await cache.image(forKey: ImageCacheKey(identity: identity, targetPixel: targetPixel))
     }
 
-    public func image(for url: URL, targetPixel: Int) async -> ImageFetchOutcome {
-        let key = ImageCacheKey(url: url, targetPixel: max(targetPixel, 1))
+    /// 取一张图。`identity` 是缓存身份，`url` 只是这一次的下载地址：
+    /// 同一个身份换了地址只取一次，同一个地址换了两份内容各取一次。
+    public func image(for url: URL, identity: String, targetPixel: Int) async -> ImageFetchOutcome {
+        let key = ImageCacheKey(identity: identity, targetPixel: max(targetPixel, 1))
         let startEpoch = epoch
 
         // 纵深防御：候选 URL 来自调用方，进管线之前再判一次，不依赖上游分类没出错。
@@ -416,7 +421,7 @@ public actor ImagePipeline {
         } else {
             let task = Task<ImageFetchOutcome, Never> { [fetcher, policy, clock] in
                 await Self.fetchWithRetry(
-                    url: key.url,
+                    url: url,
                     targetPixel: key.targetPixel,
                     fetcher: fetcher,
                     policy: policy,
