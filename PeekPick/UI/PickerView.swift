@@ -114,6 +114,11 @@ struct PickerView: View {
             guard dismissal != nil else { return }
             playExit()
         }
+        // 进入「等下一批」时，刚才那一下定格已经没有意义了：卡片不再接受点选，
+        // 留着描边只会让用户以为自己的选择还悬在那里。
+        .onChange(of: presented.isAwaitingNextBatch) { _, awaiting in
+            if awaiting { confirmedIndex = nil }
+        }
         .onDisappear { cancelAutoMore() }
         .transaction { transaction in
             // 减弱动态效果时，选中描边的出现退化为直接切换。
@@ -186,7 +191,11 @@ struct PickerView: View {
                     total: presented.loadedCount,
                     state: images.state(for: index),
                     isConfirmed: confirmedIndex == index,
-                    onSelect: { handleTap(index: index) },
+                    // 等下一批的那几秒里会话没有挂起句柄，`pick` 必然返回 false。
+                    // 这时卡片要是还挂着选择动作，第一次点按只会亮一圈描边、第二次点按
+                    // 什么都不发生，读屏还会把它念成一个必然无效的按钮。所以这一态不接点选
+                    // ——`CardView` 的 `onSelect` 本来就是为了这个 nil 态留的。
+                    onSelect: presented.isAwaitingNextBatch ? nil : { handleTap(index: index) },
                     onRetry: { images.retry(index: index, candidate: presented.candidates[index]) }
                 )
                 .onAppear {
