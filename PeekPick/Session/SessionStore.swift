@@ -44,9 +44,6 @@ final class SessionStore: ObservableObject {
     /// 一次调用带进来的东西。候选项已在意图层完成分类。
     struct BatchRequest: Sendable {
         var candidates: [PreviewCandidate]
-        /// 与候选项按位置一一对应的缓存标识。**不给默认值**：漏传要能被编译器一次列全，
-        /// 而不是靠运行时的空数组把失败藏到「缓存好像没生效」里。
-        var cacheKeys: [String]
         /// 空串表示首次调用。
         var sessionIdentifier: String
         var hasMore: Bool
@@ -54,13 +51,11 @@ final class SessionStore: ObservableObject {
 
         init(
             candidates: [PreviewCandidate],
-            cacheKeys: [String],
             sessionIdentifier: String,
             hasMore: Bool,
             title: String?
         ) {
             self.candidates = candidates
-            self.cacheKeys = cacheKeys
             self.sessionIdentifier = sessionIdentifier
             self.hasMore = hasMore
             self.title = title
@@ -109,6 +104,8 @@ final class SessionStore: ObservableObject {
         var pending: PendingSelection?
         /// 已交回「需要下一批」、正等下一轮调用。与 `pending` 互斥地决定屏幕是否留着。
         var isAwaitingNextBatch = false
+        /// 在「等下一批」的空窗期里用户点了某张卡：暂存下标，下一轮 `resume` 到达时立刻交回。
+        var queuedPickIndex: Int? = nil
     }
 
     private var sessions: [String: Session] = [:]
@@ -188,16 +185,20 @@ final class SessionStore: ObservableObject {
         // 更不该碰屏幕上那个还等人点的会话（AE8）。
         if let rejection = cacheKeyRejection(for: request) {
             PickerLog.logger(.session).notice(
-                "\(PickerLog.describe(rejection), privacy: .public) count=\(request.candidates.count, privacy: .public) keys=\(request.cacheKeys.count, privacy: .public)"
+                "\(PickerLog.describe(rejection), privacy: .public) count=\(request.candidates.count, privacy: .public)"
             )
             return .immediate(rejection)
         }
         // 新一批进来意味着屏幕重新开始：上一轮的确认屏挂起状态不能带进来，
         // 否则计时器会被永久挂住，这一批就再也不会超时。
         isIdleSuspended = false
-        // 上一轮刚收口、正在退场，而调用方已经又来了（续加载或下一次调用）：
-        // 退场作废，屏幕立刻归新一轮。否则新会话会被一段还在飞走的旧卡片挡住。
-        cancelDismissal()
+        // 如果用户在「等下一批」的空窗期已经点中了某张卡并正在退场，保留退场动画，
+        // 等 `resume` 立刻交回 `.immediate(.picked(...))`。
+        if request.sessionIdentifier.isEmpty || sessions[request.sessionIdentifier]?.queuedPickIndex == nil {
+            // 上一轮刚收口、正在退场，而调用方已经又来了（续加载或下一次调用）：
+            // 退场作废，屏幕立刻归新一轮。否则新会话会被一段还在飞走的旧卡片挡住。
+            cancelDismissal()
+        }
         if request.sessionIdentifier.isEmpty {
             return installFresh(request)
         }
@@ -210,7 +211,7 @@ final class SessionStore: ObservableObject {
     /// 也保证全仓只有这一个非测试的产生点。
     private func cacheKeyRejection(for request: BatchRequest) -> PickOutcome? {
         guard !request.candidates.isEmpty,
-              request.cacheKeys.count != request.candidates.count
+              request.candidates.contains(where: { $0.cacheIdentity == nil })
         else { return nil }
 
         // 屏幕上那张还等人点的卡片归原来那次调用，一点都不能动（AE8）：它有挂起句柄，
@@ -261,6 +262,17 @@ final class SessionStore: ObservableObject {
                 "\(PickerLog.describe(.cancelled(.unknownSession)), privacy: .public) id=\(PickerLog.shortID(request.sessionIdentifier), privacy: .public)"
             )
             return .immediate(.cancelled(.unknownSession))
+        }
+        // 用户在「等下一批」的空窗期已经点中了某张卡：直接把暂存的选择交回，不再重新呈现。
+        if let queuedIndex = session.queuedPickIndex,
+           session.candidates.indices.contains(queuedIndex) {
+            let selection = PickedSelection(
+                candidate: session.candidates[queuedIndex],
+                index: queuedIndex,
+                batchStart: session.batchStart
+            )
+            sessions.removeValue(forKey: session.key)
+            return .immediate(.picked(selection))
         }
         // 同一会话被再次调用，而上一轮还挂着：先恢复旧句柄，否则那个 perform() 永不返回。
         if session.pending != nil {
@@ -362,10 +374,36 @@ final class SessionStore: ObservableObject {
     /// 选中第 `index` 项。视图只认「当前挂起的那个会话」，不必持有令牌。
     ///
     /// 连点两次天然只算一次：第一次已经把挂起句柄恢复掉，第二次找不到可恢复的句柄。
+    /// 若正处于「等下一批」的空窗期，先把选中事件暂存并在界面上立即退场，
+    /// 等下一批 `resume` 到达时直接交回结果，避免锁死可见卡片。
     @discardableResult
     func pick(candidateIndex: Int) -> Bool {
-        guard let token = currentToken() else { return false }
-        return settleAsPicked(token: token, index: candidateIndex)
+        if let token = currentToken() {
+            return settleAsPicked(token: token, index: candidateIndex)
+        }
+        guard let key = awaitingSessionKey(),
+              var session = sessions[key],
+              session.candidates.indices.contains(candidateIndex) else {
+            return false
+        }
+        let selection = PickedSelection(
+            candidate: session.candidates[candidateIndex],
+            index: candidateIndex,
+            batchStart: session.batchStart
+        )
+        session.queuedPickIndex = candidateIndex
+        session.isAwaitingNextBatch = false
+        sessions[key] = session
+        PickerLog.logger(.session).notice(
+            "queued pick index=\(candidateIndex, privacy: .public) id=\(PickerLog.shortID(key), privacy: .public)"
+        )
+        if isForegroundActive {
+            beginDismissal(.picked(selection))
+        } else {
+            settledNote = Dismissal(outcome: .picked(selection)).note
+            present(nil)
+        }
+        return true
     }
 
     /// 尾部续加载。与 `pick` 同一层保护：第二次触发无效。

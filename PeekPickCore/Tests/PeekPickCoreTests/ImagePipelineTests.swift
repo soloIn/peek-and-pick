@@ -660,10 +660,7 @@ struct ImagePipelineTests {
         let source = makeDecodedImage(width: 300, height: 220)
         let encoded = try! #require(ImageEncoder.encode(source))
         await disk.put(
-            bytes: encoded.bytes,
-            kind: .image,
-            mime: encoded.mime,
-            targetPixel: 300,
+            DiskCacheEntry(bytes: encoded.bytes, kind: .image, mime: encoded.mime, targetPixel: 300),
             for: "content-1"
         )
 
@@ -685,6 +682,7 @@ struct ImagePipelineTests {
 
         _ = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
         #expect(await fetcher.requestCount == 1)
+        await pipeline.flushPendingWrites()
 
         // 换轮：内存与在飞都清掉，磁盘不受影响。
         await pipeline.clearCache()
@@ -711,6 +709,7 @@ struct ImagePipelineTests {
         let outcome = await task.value
         #expect(outcome.asImage != nil, "已经下完的图仍然交给这一次调用")
         #expect(await pipeline.cachedImage(for: "content-1", targetPixel: 300) == nil, "迟到的位图不许穿进下一轮")
+        await pipeline.flushPendingWrites()
         #expect(await disk.entry(for: "content-1", targetPixel: 300) != nil, "结果已经产生，就该留在磁盘上")
     }
 
@@ -721,10 +720,7 @@ struct ImagePipelineTests {
         let image = makeDecodedImage(width: 300, height: 300)
         let encoded = try #require(ImageEncoder.encode(image))
         await disk.put(
-            bytes: encoded.bytes,
-            kind: .image,
-            mime: encoded.mime,
-            targetPixel: 300,
+            DiskCacheEntry(bytes: encoded.bytes, kind: .image, mime: encoded.mime, targetPixel: 300),
             for: "content-1"
         )
 
@@ -741,6 +737,7 @@ struct ImagePipelineTests {
         let outcome = await pipeline.image(for: sampleURL, identity: "content-1", targetPixel: 300)
         #expect(outcome.asImage?.pixelWidth == 300)
         #expect(await fetcher.requestCount == 1, "坏条目要回退到网络")
+        await pipeline.flushPendingWrites()
         // 坏的那条被扔掉了，但同一条路上来的新结果又把位置填了回来——这正是 F3 的第二段。
         let repaired = await disk.entry(for: "content-1", targetPixel: 300)
         #expect(repaired != nil, "重新取到的结果要落回磁盘")
@@ -752,7 +749,10 @@ struct ImagePipelineTests {
         let (disk, root) = makeDiskCache()
         defer { try? FileManager.default.removeItem(at: root) }
         let payload = Data(repeating: 0x42, count: 500)
-        await disk.put(bytes: payload, kind: .payload, mime: "video/mp4", targetPixel: 300, for: "clip-1")
+        await disk.put(
+            DiskCacheEntry(bytes: payload, kind: .payload, mime: "video/mp4", targetPixel: 300),
+            for: "clip-1"
+        )
 
         let fetcher = ScriptedFetcher([.failed(.notFound)])
         let (pipeline, _) = makePipeline(fetcher: fetcher, disk: disk)
@@ -774,6 +774,7 @@ struct ImagePipelineTests {
 
         _ = await pipeline.image(for: sampleURL, identity: "clip-1", targetPixel: 300)
         #expect(await fetcher.requestCount == 1)
+        await pipeline.flushPendingWrites()
         await pipeline.clearCache()
 
         let again = await pipeline.image(for: sampleURL, identity: "clip-1", targetPixel: 300)

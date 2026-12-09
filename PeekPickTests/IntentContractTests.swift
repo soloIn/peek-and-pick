@@ -80,8 +80,7 @@ struct IntentContractTests {
         #expect(request.candidates[0].passthroughID == "id-1")
         #expect(request.candidates[1].passthroughID == "id-2")
         #expect(request.candidates[0].rawValue == "https://example.com/1.jpg")
-        // 缓存标识两边都要给：只看一边会变成「长度校验通过、缓存却全部落空」。
-        #expect(request.cacheKeys == ["c-1", "c-2"])
+        // 缓存标识只存一份：由 candidates[i].cacheIdentity 承载。
         #expect(request.candidates[0].cacheIdentity == "c-1")
         #expect(request.candidates[1].cacheIdentity == "c-2")
         #expect(request.sessionIdentifier == "会话-9")
@@ -107,7 +106,6 @@ struct IntentContractTests {
         // 标识缺失时回退为候选项原文（R5）。
         #expect(request.candidates[0].passthroughID == "纯文本候选")
         // 缓存标识缺席就是空的：它不借用透传标识，也不借用原文（R1）。
-        #expect(request.cacheKeys.isEmpty)
         #expect(request.candidates[0].cacheIdentity == nil)
         #expect(request.sessionIdentifier.isEmpty)
         #expect(!request.hasMore)

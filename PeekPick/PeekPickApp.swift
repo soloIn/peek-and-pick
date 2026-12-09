@@ -37,7 +37,6 @@ struct PeekPickApp: App {
             _ = SessionStore.shared.install(
                 SessionStore.BatchRequest(
                     candidates: models,
-                    cacheKeys: urls,
                     sessionIdentifier: "",
                     hasMore: false,
                     title: "预览与选择"
@@ -55,7 +54,6 @@ struct PeekPickApp: App {
         _ = SessionStore.shared.install(
             SessionStore.BatchRequest(
                 candidates: models,
-                cacheKeys: texts,
                 sessionIdentifier: "",
                 hasMore: true,
                 title: "测试"
@@ -105,7 +103,6 @@ struct PeekPickApp: App {
         _ = SessionStore.shared.install(
             SessionStore.BatchRequest(
                 candidates: more,
-                cacheKeys: moreTexts,
                 sessionIdentifier: key,
                 hasMore: false,
                 title: "测试"

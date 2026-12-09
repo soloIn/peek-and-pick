@@ -20,7 +20,6 @@ struct ConfirmStateTests {
         guard case .presenting(let token) = store.install(
             SessionStore.BatchRequest(
                 candidates: candidates,
-                cacheKeys: (0..<count).map { "key-\($0 + 1)" },
                 sessionIdentifier: "",
                 hasMore: false,
                 title: "选一张"
@@ -89,7 +88,6 @@ struct ConfirmStateTests {
         guard case .presenting(let token) = store.install(
             SessionStore.BatchRequest(
                 candidates: candidates,
-                cacheKeys: ["https://example.com/1.jpg"],
                 sessionIdentifier: "",
                 hasMore: false,
                 title: nil

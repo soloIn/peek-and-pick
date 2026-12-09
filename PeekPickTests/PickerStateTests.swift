@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 
@@ -90,7 +91,6 @@ struct PickerStateTests {
         guard case .presenting(let token) = store.install(
             SessionStore.BatchRequest(
                 candidates: candidates,
-                cacheKeys: keys,
                 sessionIdentifier: "",
                 hasMore: hasMore,
                 title: nil
@@ -158,8 +158,11 @@ struct PickerStateTests {
         // 会话留着：用同一标识再来一次，候选会从第 13 项接着排。
         guard case .presenting = store.install(
             SessionStore.BatchRequest(
-                candidates: CandidateBatch.build(rawItems: ["https://example.com/13.jpg"], startingOrdinal: 13),
-                cacheKeys: ["https://example.com/13.jpg"],
+                candidates: CandidateBatch.build(
+                    rawItems: ["https://example.com/13.jpg"],
+                    cacheIdentities: ["https://example.com/13.jpg"],
+                    startingOrdinal: 13
+                ),
                 sessionIdentifier: sessionID,
                 hasMore: false,
                 title: nil
@@ -227,6 +230,28 @@ private actor IdleFetcher: ImageFetching {
     func fetch(_ url: URL, targetPixel: Int) async -> ImageFetchOutcome { .failed(.notFound) }
 }
 
+/// 返回一张确定位图，用来把 `ImageLoader.states` 填成非空已加载态再测磁盘清理。
+private actor StubImageFetcher: ImageFetching {
+    private let image: DecodedImage
+
+    init() {
+        let context = CGContext(
+            data: nil,
+            width: 32,
+            height: 32,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        self.image = DecodedImage(cgImage: context.makeImage()!)
+    }
+
+    func fetch(_ url: URL, targetPixel: Int) async -> ImageFetchOutcome {
+        .image(image)
+    }
+}
+
 private func makeDiskCache() -> (DiskImageCache, URL) {
     let root = FileManager.default.temporaryDirectory
         .appendingPathComponent("peekpick-empty-state-tests", isDirectory: true)
@@ -278,14 +303,27 @@ struct CacheUsageTests {
         let (disk, root) = makeDiskCache()
         defer { try? FileManager.default.removeItem(at: root) }
         await disk.put(
-            bytes: Data(repeating: 1, count: 400),
-            kind: .image,
-            mime: "image/jpeg",
-            targetPixel: 1024,
+            DiskCacheEntry(bytes: Data(repeating: 1, count: 400), kind: .image, mime: "image/jpeg", targetPixel: 1024),
             for: "photo-1"
         )
 
-        let loader = ImageLoader(fetcher: IdleFetcher(), thumbnails: nil, disk: disk)
+        let loader = ImageLoader(fetcher: StubImageFetcher(), thumbnails: nil, disk: disk)
+        let candidate = CandidateBatch.build(
+            rawItems: ["https://example.com/1.jpg"],
+            cacheIdentities: ["photo-2"]
+        )[0]
+        loader.load(index: 0, candidate: candidate)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while ContinuousClock.now < deadline {
+            if case .image = loader.state(for: 0) { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        guard case .image = loader.state(for: 0) else {
+            Issue.record("清理前应当先加载出位图状态")
+            return
+        }
+        let statesBeforeClear = loader.states
+
         await loader.refreshDiskUsage()
         guard case .available(let before) = loader.diskUsage else {
             Issue.record("应当读到占用，实际是 \(loader.diskUsage)")
@@ -297,7 +335,7 @@ struct CacheUsageTests {
 
         #expect(loader.diskUsage == .available(bytes: 0))
         #expect(await disk.entry(for: "photo-1", targetPixel: 1024) == nil)
-        #expect(loader.states.isEmpty, "清理只作用于磁盘层，卡片状态一点都不该动（R18）")
+        #expect(loader.states == statesBeforeClear, "清理只作用于磁盘层，卡片状态一点都不该动（R18）")
         #expect(!loader.isClearingCache, "清完要把「正在清理…」放掉")
     }
 }

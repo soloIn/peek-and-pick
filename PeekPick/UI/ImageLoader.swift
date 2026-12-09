@@ -644,21 +644,34 @@ final class ImageLoader: ObservableObject {
 
     // MARK: 磁盘占用
 
+    /// 进行中的磁盘占用刷新任务：合并同一轮唤醒内的并发请求。
+    private var refreshDiskUsageTask: Task<Void, Never>?
+
     /// 重新读一次磁盘占用。空态出现与 App 回到前台时各调一次。
     ///
     /// 走 `rescan()` 而不是读缓存账：系统可能在后台把 Caches 清掉，那一部分只有重新枚举
     /// 目录才看得见。没注入磁盘层（测试、或缓存被关掉）就报「不可用」。
     func refreshDiskUsage() async {
-        guard let disk = self.disk else {
-            diskUsage = .unavailable
+        if let refreshDiskUsageTask {
+            await refreshDiskUsageTask.value
             return
         }
-        if let bytes = await disk.rescan() {
-            diskUsage = .available(bytes: bytes)
-        } else {
-            // 目录读不了：这不是「占用是 0」，两件事要分开说。
-            diskUsage = .unavailable
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let disk = self.disk else {
+                self.diskUsage = .unavailable
+                return
+            }
+            if let bytes = await disk.rescan() {
+                self.diskUsage = .available(bytes: bytes)
+            } else {
+                // 目录读不了：这不是「占用是 0」，两件事要分开说。
+                self.diskUsage = .unavailable
+            }
         }
+        refreshDiskUsageTask = task
+        await task.value
+        refreshDiskUsageTask = nil
     }
 
     /// 清空磁盘层。内存缓存与 `states` 一概不动——用户关心的是下一次唤醒有没有图，
@@ -668,6 +681,9 @@ final class ImageLoader: ObservableObject {
         isClearingCache = true
         await disk.clear()
         isClearingCache = false
+        if let refreshDiskUsageTask {
+            await refreshDiskUsageTask.value
+        }
         // 清完再扫一遍，而不是直接把账写成 0：清理期间可能有迟到的写入已经落盘，
         // 那个数字要按实际的显示，不能替用户抹平。
         await refreshDiskUsage()

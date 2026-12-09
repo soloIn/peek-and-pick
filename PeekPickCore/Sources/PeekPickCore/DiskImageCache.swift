@@ -25,13 +25,20 @@ public enum DiskCacheKind: UInt8, Sendable, Equatable {
     case payload = 2
 }
 
-/// 从磁盘读回的一条。
+/// 从磁盘读回或写入的一条。
 public struct DiskCacheEntry: Sendable, Equatable {
     /// 图片是降采样后的编码字节（JPEG / PNG），载荷是原始字节。
     public let bytes: Data
     public let kind: DiskCacheKind
     public let mime: String
     public let targetPixel: Int
+
+    public init(bytes: Data, kind: DiskCacheKind, mime: String, targetPixel: Int) {
+        self.bytes = bytes
+        self.kind = kind
+        self.mime = mime
+        self.targetPixel = targetPixel
+    }
 }
 
 /// 跨会话的磁盘缓存：按缓存标识存取字节，单一预算、先写入先删除。
@@ -47,10 +54,23 @@ public actor DiskImageCache {
         let sequence: UInt64
     }
 
+    private struct ScannedEntry: Sendable {
+        let name: String
+        let bytes: Int
+        let createdAt: Date
+    }
+
+    private struct ScanResult: Sendable {
+        let isUsable: Bool
+        let entries: [ScannedEntry]
+    }
+
     private let rootDirectory: URL
     /// 当前版本的目录。旧版本的兄弟目录在第一次使用时整棵删掉。
     private let directory: URL
     public let budget: Int
+    /// 触发淘汰后的低水位线：一次淘汰到该水位之下，避免稳态下每次写入都全表重排。
+    private let lowWatermark: Int
 
     private var records: [String: Record] = [:]
     private var totalBytes = 0
@@ -58,20 +78,29 @@ public actor DiskImageCache {
     /// 目录建不出或读不了时为 false：此后读一律 miss、写一律按未落盘处理。
     private var isUsable = false
     private var didLoad = false
+    /// 进行中的加载/重扫任务：并发唤醒合并到同一个扫描任务上，不重复扫盘。
+    private var scanTask: Task<Int?, Never>?
 
     /// `directory` 是**根**目录，版本子目录由这一层自己起停；测试传临时目录即可。
-    public init(directory: URL? = nil, budget: Int = DiskCacheBudget.standardBytes) {
+    public init(
+        directory: URL? = nil,
+        budget: Int = DiskCacheBudget.standardBytes,
+        lowWatermark: Int? = nil
+    ) {
         let root = directory ?? Self.defaultRootDirectory()
         self.rootDirectory = root
         self.directory = root.appendingPathComponent(DiskCacheFormat.directoryName, isDirectory: true)
-        self.budget = max(budget, 1)
+        let clampedBudget = max(budget, 1)
+        self.budget = clampedBudget
+        let defaultLowWatermark = max(clampedBudget * 85 / 100, 1)
+        self.lowWatermark = min(max(lowWatermark ?? defaultLowWatermark, 1), clampedBudget)
     }
 
     // MARK: 读
 
     /// 按缓存标识与目标像素取一条。损坏、截断、版本不符都当作没有，并顺手删掉（R9）。
-    public func entry(for identity: String, targetPixel: Int) -> DiskCacheEntry? {
-        loadIfNeeded()
+    public func entry(for identity: String, targetPixel: Int) async -> DiskCacheEntry? {
+        await loadIfNeeded()
         guard isUsable else { return nil }
         let pixel = max(targetPixel, 1)
         let name = Self.fileName(identity: identity, targetPixel: pixel)
@@ -93,26 +122,20 @@ public actor DiskImageCache {
         )
     }
 
-    /// 当前占用。目录不可读时返回 nil——它与「占用是 0」是两件事。
-    public func usage() -> Int? {
-        loadIfNeeded()
-        return isUsable ? totalBytes : nil
-    }
-
     // MARK: 写
 
     /// 落一条。写不进、单条超上限、目录不可用都只是「没落盘」，不抛（KTD2、R12）。
-    public func put(
-        bytes: Data,
-        kind: DiskCacheKind,
-        mime: String,
-        targetPixel: Int,
-        for identity: String
-    ) {
-        loadIfNeeded()
+    public func put(_ entry: DiskCacheEntry, for identity: String) async {
+        await loadIfNeeded()
         guard isUsable else { return }
-        let pixel = max(targetPixel, 1)
-        let payload = Self.encodeEntry(bytes: bytes, kind: kind, mime: mime, targetPixel: pixel)
+        let pixel = max(entry.targetPixel, 1)
+        let normalized = DiskCacheEntry(
+            bytes: entry.bytes,
+            kind: entry.kind,
+            mime: entry.mime,
+            targetPixel: pixel
+        )
+        let payload = Self.encodeEntry(normalized)
         // 单条就超上限：这条不写，也不为了写它去清空全部（R12）。
         guard payload.count <= budget else { return }
 
@@ -131,19 +154,25 @@ public actor DiskImageCache {
     // MARK: 起停
 
     /// 重新枚举目录。系统可能在后台把 Caches 清掉，空态出现与回到前台时用它对齐。
-    public func rescan() -> Int? {
+    /// 并发调用共享同一次扫描，避免一次唤醒触发多次全盘枚举。
+    public func rescan() async -> Int? {
+        if let scanTask {
+            return await scanTask.value
+        }
         didLoad = false
-        loadIfNeeded()
-        return isUsable ? totalBytes : nil
+        return await runScan()
     }
 
     /// 清空磁盘层。调用方只清这一层，内存层归管线管（R18）。
-    public func clear() {
-        loadIfNeeded()
+    public func clear() async {
+        await loadIfNeeded()
         guard isUsable else { return }
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        for name in names {
-            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil
+        )) ?? []
+        for url in urls {
+            try? FileManager.default.removeItem(at: url)
         }
         records.removeAll()
         totalBytes = 0
@@ -158,16 +187,53 @@ public actor DiskImageCache {
     }
 
     /// 第一次用到时枚举一次目录，此后占用与淘汰都不扫盘（KTD3）。
-    private func loadIfNeeded() {
+    private func loadIfNeeded() async {
+        if let scanTask {
+            _ = await scanTask.value
+            return
+        }
         guard !didLoad else { return }
-        didLoad = true
-        prepareDirectories()
-        guard isUsable else { return }
-        loadIndex()
-        evictIfNeeded()
+        _ = await runScan()
     }
 
-    private func prepareDirectories() {
+    private func runScan() async -> Int? {
+        let root = rootDirectory
+        let dir = directory
+        let task = Task<Int?, Never> { [weak self] in
+            let result = await Self.scanDirectory(rootDirectory: root, directory: dir)
+            guard let self else { return nil }
+            return await self.applyScanResult(result)
+        }
+        scanTask = task
+        return await task.value
+    }
+
+    private func applyScanResult(_ result: ScanResult) -> Int? {
+        scanTask = nil
+        didLoad = true
+        isUsable = result.isUsable
+        guard result.isUsable else {
+            records.removeAll()
+            totalBytes = 0
+            return nil
+        }
+        records.removeAll()
+        totalBytes = 0
+        for item in result.entries {
+            sequence &+= 1
+            records[item.name] = Record(
+                bytes: item.bytes,
+                createdAt: item.createdAt,
+                sequence: sequence
+            )
+            totalBytes += item.bytes
+        }
+        evictIfNeeded()
+        return totalBytes
+    }
+
+    /// 在全局并发执行器上完成目录起停与批量属性读取，不阻塞 `DiskImageCache` actor。
+    private nonisolated static func scanDirectory(rootDirectory: URL, directory: URL) async -> ScanResult {
         let fileManager = FileManager.default
 
         // 起停：别的版本目录整棵删掉。它只可能出自我们自己，不做迁移。
@@ -183,42 +249,37 @@ public actor DiskImageCache {
         do {
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
-            isUsable = false
-            return
+            return ScanResult(isUsable: false, entries: [])
         }
         guard fileManager.isReadableFile(atPath: directory.path) else {
-            isUsable = false
-            return
+            return ScanResult(isUsable: false, entries: [])
         }
-        isUsable = true
-    }
 
-    private func loadIndex() {
-        let fileManager = FileManager.default
-        guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else {
-            isUsable = false
-            return
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .creationDateKey, .contentModificationDateKey]
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: Array(keys)
+        ) else {
+            return ScanResult(isUsable: false, entries: [])
         }
-        records.removeAll()
-        totalBytes = 0
-        for name in names {
-            let url = directory.appendingPathComponent(name)
+
+        var entries: [ScannedEntry] = []
+        entries.reserveCapacity(urls.count)
+        for url in urls {
+            let name = url.lastPathComponent
             // 只认 `<摘要>.bin`：上次写盘留下的临时文件、别的东西都删掉，也不计入占用。
-            guard Self.isEntryFileName(name) else {
+            guard isEntryFileName(name) else {
                 try? fileManager.removeItem(at: url)
                 continue
             }
-            let values = try? url.resourceValues(
-                forKeys: [.fileSizeKey, .creationDateKey, .contentModificationDateKey]
-            )
-            sequence &+= 1
-            records[name] = Record(
+            let values = try? url.resourceValues(forKeys: keys)
+            entries.append(ScannedEntry(
+                name: name,
                 bytes: values?.fileSize ?? 0,
-                createdAt: values?.creationDate ?? values?.contentModificationDate ?? .distantPast,
-                sequence: sequence
-            )
-            totalBytes += values?.fileSize ?? 0
+                createdAt: values?.creationDate ?? values?.contentModificationDate ?? .distantPast
+            ))
         }
+        return ScanResult(isUsable: true, entries: entries)
     }
 
     // MARK: 记账
@@ -234,6 +295,7 @@ public actor DiskImageCache {
     }
 
     /// 先写入先删除。图片与载荷在同一条队列里，不按类型分池，也不看过时间（R11、R13）。
+    /// 超出 `budget` 时淘汰到 `lowWatermark` 以下，避免稳态下每次写入都触发全表排序。
     private func evictIfNeeded() {
         guard totalBytes > budget else { return }
         let ordered = records.sorted { lhs, rhs in
@@ -242,7 +304,7 @@ public actor DiskImageCache {
             }
             return lhs.value.sequence < rhs.value.sequence
         }
-        for (name, record) in ordered where totalBytes > budget {
+        for (name, record) in ordered where totalBytes > lowWatermark {
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
             records[name] = nil
             totalBytes -= record.bytes
@@ -297,22 +359,17 @@ public actor DiskImageCache {
         return name.dropLast(4).allSatisfy(\.isHexDigit)
     }
 
-    private static func encodeEntry(
-        bytes: Data,
-        kind: DiskCacheKind,
-        mime: String,
-        targetPixel: Int
-    ) -> Data {
-        let mimeBytes = Array(mime.utf8)
-        var out = Data(capacity: fixedHeaderBytes + mimeBytes.count + bytes.count)
+    private static func encodeEntry(_ entry: DiskCacheEntry) -> Data {
+        let mimeBytes = Array(entry.mime.utf8)
+        var out = Data(capacity: fixedHeaderBytes + mimeBytes.count + entry.bytes.count)
         out.append(contentsOf: magic)
         appendBigEndian(DiskCacheFormat.version, to: &out)
-        out.append(kind.rawValue)
-        appendBigEndian(UInt32(clamping: targetPixel), to: &out)
+        out.append(entry.kind.rawValue)
+        appendBigEndian(UInt32(clamping: entry.targetPixel), to: &out)
         appendBigEndian(UInt16(clamping: mimeBytes.count), to: &out)
-        appendBigEndian(UInt32(clamping: bytes.count), to: &out)
+        appendBigEndian(UInt32(clamping: entry.bytes.count), to: &out)
         out.append(contentsOf: mimeBytes)
-        out.append(bytes)
+        out.append(entry.bytes)
         return out
     }
 

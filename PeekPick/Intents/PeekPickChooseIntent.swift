@@ -67,8 +67,7 @@ struct PeekPickChooseIntent: AppIntent {
     /// 唯一被对位的地方：把 `titles` 与 `passthroughIDs` 写反、或把会话标识写死空串，
     /// 快捷指令就会拿到错的名称与标识，而界面上看不出任何异常。
     ///
-    /// 缓存标识两边都要给：`candidates[i].cacheIdentity` 决定取图认谁，`cacheKeys` 决定
-    /// 整批要不要被拒——只给一边，就会变成「长度校验通过、缓存却全部落空」。
+    /// 缓存标识只放在 `candidates[i].cacheIdentity` 中，校验与取图共用同一处数据源。
     func makeRequest() -> SessionStore.BatchRequest {
         let cacheKeys = keys ?? []
         let models = CandidateBatch.build(
@@ -79,7 +78,6 @@ struct PeekPickChooseIntent: AppIntent {
         )
         return SessionStore.BatchRequest(
             candidates: models,
-            cacheKeys: cacheKeys,
             sessionIdentifier: sessionIdentifier ?? "",
             hasMore: BooleanFlag.parse(hasMore),
             title: windowTitle

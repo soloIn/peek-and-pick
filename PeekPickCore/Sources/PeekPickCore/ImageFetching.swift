@@ -379,6 +379,8 @@ public actor ImagePipeline {
     /// 每次清缓存自增。在飞的那一次若跨过了清空点，它的结果不该再插回缓存——
     /// 否则「会话切换时清空」这个硬边界会被一个迟到的响应重新凿穿。
     private var epoch: UInt64 = 0
+    /// 后台编码与落盘任务，确保在飞写入不阻塞返回路径、不丢结果且可追踪。
+    private var pendingWrites: [UUID: Task<Void, Never>] = [:]
 
     public init(
         fetcher: any ImageFetching,
@@ -465,9 +467,9 @@ public actor ImagePipeline {
         }
 
         // 落盘：结果已经产生，哪怕这一刻已经换轮、已经没人再等，也留下——下一次唤醒正好用上。
-        // 反过来，传输被真的掐断时没有结果，本来也没东西可写。所以这一处**不看** `epoch`（R7）。
+        // 编码与原子写放到独立后台任务中执行，不阻塞图片返回路径；不看 `epoch`（R7）。
         if let disk {
-            await Self.store(outcome, into: disk, for: key)
+            enqueueStore(outcome, into: disk, for: key)
         }
 
         // 先落缓存，再看取消。
@@ -475,8 +477,52 @@ public actor ImagePipeline {
         return outcome
     }
 
+    /// 从 `nonisolated` 上下文启动低优先级写盘任务，避免阻塞 `ImagePipeline` actor 与返回路径，
+    /// 同时不继承调用方的取消信号，确保已下载的图不会丢结果。
+    private func enqueueStore(
+        _ outcome: ImageFetchOutcome,
+        into disk: DiskImageCache,
+        for key: ImageCacheKey
+    ) {
+        switch outcome {
+        case .image, .nonImage:
+            break
+        case .cancelled, .failed:
+            return
+        }
+        let writeID = UUID()
+        let task = Self.spawnStoreTask(outcome, into: disk, for: key) { [weak self] in
+            await self?.finishWrite(id: writeID)
+        }
+        pendingWrites[writeID] = task
+    }
+
+    private func finishWrite(id: UUID) {
+        pendingWrites[id] = nil
+    }
+
+    /// 等待所有后台写盘任务完成，供测试验证落盘结果。
+    public func flushPendingWrites() async {
+        let tasks = Array(pendingWrites.values)
+        for task in tasks {
+            await task.value
+        }
+    }
+
+    private nonisolated static func spawnStoreTask(
+        _ outcome: ImageFetchOutcome,
+        into disk: DiskImageCache,
+        for key: ImageCacheKey,
+        onComplete: @escaping @Sendable () async -> Void
+    ) -> Task<Void, Never> {
+        Task(priority: .utility) {
+            await store(outcome, into: disk, for: key)
+            await onComplete()
+        }
+    }
+
     /// 把一次结局变成磁盘上的一条。图片先编码（编不出来就按未落盘处理），载荷原样写。
-    private static func store(
+    private nonisolated static func store(
         _ outcome: ImageFetchOutcome,
         into disk: DiskImageCache,
         for key: ImageCacheKey
@@ -485,18 +531,22 @@ public actor ImagePipeline {
         case .image(let image):
             guard let encoded = ImageEncoder.encode(image) else { return }
             await disk.put(
-                bytes: encoded.bytes,
-                kind: .image,
-                mime: encoded.mime,
-                targetPixel: key.targetPixel,
+                DiskCacheEntry(
+                    bytes: encoded.bytes,
+                    kind: .image,
+                    mime: encoded.mime,
+                    targetPixel: key.targetPixel
+                ),
                 for: key.identity
             )
         case .nonImage(let payload, let mime):
             await disk.put(
-                bytes: payload,
-                kind: .payload,
-                mime: mime,
-                targetPixel: key.targetPixel,
+                DiskCacheEntry(
+                    bytes: payload,
+                    kind: .payload,
+                    mime: mime,
+                    targetPixel: key.targetPixel
+                ),
                 for: key.identity
             )
         case .cancelled, .failed:

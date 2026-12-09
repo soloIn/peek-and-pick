@@ -24,7 +24,6 @@ struct SessionStoreTests {
             : CandidateBatch.build(rawItems: items, cacheIdentities: effectiveKeys, startingOrdinal: startingOrdinal)
         return SessionStore.BatchRequest(
             candidates: candidates,
-            cacheKeys: effectiveKeys,
             sessionIdentifier: session,
             hasMore: hasMore,
             title: title
@@ -581,6 +580,33 @@ struct SessionStoreTests {
             return
         }
         #expect(selection.sessionOrdinal == 2)
+    }
+
+    @Test("等下一批的空窗期点选卡片：立即记录并退场，下一批到达时直接交回选中结果")
+    func pickWhileAwaitingQueuesSelectionAndResolvesOnResume() async {
+        let store = SessionStore()
+        store.dismissalDuration = .milliseconds(20)
+        store.applicationDidBecomeActive()
+        guard case .presenting(let token) = store.install(request(count: 3, hasMore: true)) else {
+            Issue.record("首次安装应当呈现")
+            return
+        }
+        let key = store.presented!.sessionKey
+        _ = store.settleAsNeedsMore(token: token)
+        #expect(store.presented?.isAwaitingNextBatch == true)
+
+        #expect(store.pick(candidateIndex: 1))
+        #expect(store.dismissal == .picked)
+        #expect(store.pick(candidateIndex: 2) == false, "暂存一次之后不能再重复选中")
+
+        // 下一批到达：直接返回刚才暂存的选中结果，不再重新呈现。
+        let resumed = store.install(request(count: 2, session: key))
+        guard case .immediate(.picked(let selection)) = resumed else {
+            Issue.record("应当直接交回暂存的选中结果，实际是 \(resumed)")
+            return
+        }
+        #expect(selection.sessionOrdinal == 2)
+        #expect(selection.content == "https://example.com/2.jpg")
     }
 }
 
