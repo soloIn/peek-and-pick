@@ -58,3 +58,44 @@ jobs:
           path: TestResults.xcresult
           retention-days: 7
           if-no-files-found: ignore
+
+  ipa:
+    name: 构建 IPA
+    if: github.event_name != 'pull_request'
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 归档 Release（未签名）
+        run: |
+          PLUGINS="$(xcode-select -p)/Platforms/iPhoneOS.platform/Developer/usr/lib/swift/host/plugins"
+          xcodebuild archive \
+            -project PeekPick.xcodeproj \
+            -scheme PeekPick \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/PeekPick.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            OTHER_SWIFT_FLAGS='$(inherited) -plugin-path '"$PLUGINS"
+
+      - name: 打包成 IPA
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -R build/PeekPick.xcarchive/Products/Applications/PeekPick.app build/ipa/Payload/
+          cd build/ipa
+          zip -qry ../PeekPick-unsigned.ipa Payload
+          cd ..
+          ls -lh PeekPick-unsigned.ipa
+
+      - name: 上传 IPA
+        uses: actions/upload-artifact@v7
+        with:
+          name: PeekPick-ipa
+          path: build/PeekPick-unsigned.ipa
+          retention-days: 14
+          if-no-files-found: error
