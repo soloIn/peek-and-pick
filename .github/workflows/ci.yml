@@ -15,32 +15,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  core-tests:
-    name: PeekPickCore 测试
+  build:
+    name: 测试并构建 IPA
     runs-on: xcode-27
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
-      - name: 工具链版本
-        run: swift --version
+      - name: 显示工具链版本
+        run: |
+          swift --version
+          xcodebuild -version
+          xcrun simctl list runtimes
 
       - name: 运行 PeekPickCore 测试
         run: swift test --package-path PeekPickCore
 
-  app-tests:
-    name: App 构建与测试
-    runs-on: xcode-27
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: 显示 Xcode 与模拟器
-        run: |
-          xcodebuild -version
-          xcrun simctl list runtimes
-
-      - name: 构建并运行单元测试与 UI 测试
+      - name: 构建并运行 App 单元测试与 UI 测试
         run: |
           PLUGINS="$(xcode-select -p)/Platforms/iPhoneOS.platform/Developer/usr/lib/swift/host/plugins"
           xcodebuild test \
@@ -59,15 +50,8 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  ipa:
-    name: 构建 IPA
-    if: github.event_name != 'pull_request'
-    runs-on: xcode-27
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-
       - name: 归档 Release（未签名）
+        if: github.event_name != 'pull_request'
         run: |
           PLUGINS="$(xcode-select -p)/Platforms/iPhoneOS.platform/Developer/usr/lib/swift/host/plugins"
           xcodebuild archive \
@@ -84,6 +68,7 @@ jobs:
             OTHER_SWIFT_FLAGS='$(inherited) -plugin-path '"$PLUGINS"
 
       - name: 打包成 IPA
+        if: github.event_name != 'pull_request'
         run: |
           mkdir -p build/ipa/Payload
           cp -R build/PeekPick.xcarchive/Products/Applications/PeekPick.app build/ipa/Payload/
@@ -93,6 +78,7 @@ jobs:
           ls -lh PeekPick-unsigned.ipa
 
       - name: 上传 IPA
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
           name: PeekPick-ipa
