@@ -319,7 +319,12 @@ struct DiskImageCacheTests {
         let root = makeTemporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         // 把根目录本身做成一个文件：版本子目录就建不出来了。
-        _ = FileManager.default.createFile(atPath: root.path, contents: Data([0x00]))
+        // 全新环境下父目录还不存在，createFile 会静默失败，所以先建出父目录并确认文件建成。
+        try? FileManager.default.createDirectory(
+            at: root.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        #expect(FileManager.default.createFile(atPath: root.path, contents: Data([0x00])))
 
         let cache = DiskImageCache(directory: root)
         await cache.put(

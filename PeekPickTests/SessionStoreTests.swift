@@ -164,7 +164,7 @@ struct SessionStoreTests {
         #expect(store.presented != nil, "上台前不该走表")
         // 上台前之后才开始算。
         store.applicationDidBecomeActive()
-        try? await Task.sleep(for: .milliseconds(80))
+        await waitUntil { store.presented == nil }
         #expect(store.presented == nil, "上台前之后应当开始计时")
         _ = store.settleAsCancelled(token: token, reason: .userCancelled)
     }
@@ -203,7 +203,7 @@ struct SessionStoreTests {
         #expect(store.presented != nil, "挂起期间不该收口")
 
         store.resumeIdleTimer()
-        try? await Task.sleep(for: .milliseconds(100))
+        await waitUntil { store.presented == nil }
         #expect(store.presented == nil, "退场后应当重新开始计时")
         _ = store.settleAsCancelled(token: token, reason: .userCancelled)
     }
