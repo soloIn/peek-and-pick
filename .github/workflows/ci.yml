@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -85,3 +85,23 @@ jobs:
           path: build/PeekPick-unsigned.ipa
           retention-days: 14
           if-no-files-found: error
+
+      - name: 发布 Release
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(sed -n 's/.*MARKETING_VERSION = \([^;]*\);.*/\1/p' PeekPick.xcodeproj/project.pbxproj | head -1)"
+          TAG="v${VERSION}-build.${{ github.run_number }}"
+          ASSET="build/PeekPick-${TAG}-unsigned.ipa"
+          cp build/PeekPick-unsigned.ipa "$ASSET"
+          NOTES="自动构建（main @ ${GITHUB_SHA:0:7}）：PeekPickCore 测试、App 单元测试与 UI 测试全部通过。产物为未签名 IPA，安装前需自行签名。"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --clobber
+          else
+            gh release create "$TAG" "$ASSET" \
+              --title "PeekPick ${TAG}" \
+              --notes "$NOTES" \
+              --prerelease \
+              --target "$GITHUB_SHA"
+          fi
