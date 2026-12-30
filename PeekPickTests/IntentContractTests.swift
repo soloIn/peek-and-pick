@@ -4,7 +4,7 @@ import PeekPickCore
 @testable import PeekPick
 
 @MainActor
-@Suite("意图契约与返回实体")
+@Suite("意图契约与返回实体", .serialized)
 struct IntentContractTests {
 
     @Test("选中 → 实体带内容、两道序号与透传标识（R12）")
@@ -259,7 +259,7 @@ struct IntentContractTests {
     }
 }
 
-@Suite("实体自省")
+@Suite("实体自省", .serialized)
 struct ResultEntityIntrospectionTests {
 
     @Test("TransientAppEntity 要求无参初始化，系统靠它重建实体")

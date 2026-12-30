@@ -4,7 +4,7 @@ import PeekPickCore
 @testable import PeekPick
 
 @MainActor
-@Suite("会话表与收口")
+@Suite("会话表与收口", .serialized)
 struct SessionStoreTests {
 
     private func request(
@@ -172,15 +172,16 @@ struct SessionStoreTests {
     @Test("用户有动作会重置计时")
     func interactionPostponesTimeout() async {
         let store = SessionStore()
-        store.idleTimeout = .milliseconds(60)
+        store.idleTimeout = .milliseconds(500)
+        store.dismissalDuration = .milliseconds(1)
         store.applicationDidBecomeActive()
         guard case .presenting(let token) = store.install(request(count: 3)) else {
             Issue.record("首次安装应当呈现")
             return
         }
-        try? await Task.sleep(for: .milliseconds(40))
+        try? await Task.sleep(for: .milliseconds(350))
         store.noteInteraction()
-        try? await Task.sleep(for: .milliseconds(40))
+        try? await Task.sleep(for: .milliseconds(350))
         // 若计时没被重置，这里已经收口了。
         #expect(store.presented != nil)
         _ = store.settleAsCancelled(token: token, reason: .userCancelled)
@@ -287,10 +288,10 @@ struct SessionStoreTests {
 
     // MARK: 交还前台
 
-    /// 轮询到条件成立为止。整个套件并行跑，主 actor 上挤着几十个测试，
-    /// 固定 sleep 在这里只是碰运气——已经见过 60 毫秒不够的时候。
+    /// 轮询到条件成立为止。CI 的模拟器会卡顿，固定 sleep 在这里只是碰运气——
+    /// 已经见过 60 毫秒不够的时候。
     private func waitUntil(_ condition: () -> Bool) async {
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(10)
         while ContinuousClock.now < deadline {
             if condition() { return }
             try? await Task.sleep(for: .milliseconds(5))

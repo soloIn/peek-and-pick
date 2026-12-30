@@ -6,7 +6,7 @@ import PeekPickCore
 @testable import PeekPick
 
 @MainActor
-@Suite("确认屏")
+@Suite("确认屏", .serialized)
 struct ConfirmStateTests {
 
     private func storeWithSession(count: Int) -> (SessionStore, UUID) {

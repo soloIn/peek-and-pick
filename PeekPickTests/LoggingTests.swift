@@ -5,7 +5,7 @@ import PeekPickCore
 
 @testable import PeekPick
 
-@Suite("日志门面")
+@Suite("日志门面", .serialized)
 struct LoggingTests {
 
     @Test("URL 只留 scheme://host，路径与查询串都不留")

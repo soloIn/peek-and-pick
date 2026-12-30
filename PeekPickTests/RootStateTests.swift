@@ -15,7 +15,7 @@ private actor SilentFetcher: ImageFetching {
 }
 
 @MainActor
-@Suite("空态与根视图")
+@Suite("空态与根视图", .serialized)
 struct RootStateTests {
 
     private func request(count: Int, hasMore: Bool = false) -> SessionStore.BatchRequest {
@@ -33,7 +33,7 @@ struct RootStateTests {
     }
 
     /// 轮询到条件成立为止：取图是异步的，主线程让出来才能推进。
-    private func waitUntil(timeout: Duration = .seconds(2), _ condition: @Sendable () async -> Bool) async {
+    private func waitUntil(timeout: Duration = .seconds(10), _ condition: @Sendable () async -> Bool) async {
         let deadline = ContinuousClock.now + timeout
         while ContinuousClock.now < deadline {
             if await condition() { return }

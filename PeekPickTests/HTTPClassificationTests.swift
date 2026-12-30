@@ -10,7 +10,7 @@ import PeekPickCore
 /// 中断 / 超 16MB / 非图片 MIME 六个场景全都只在核心的 `ScriptedFetcher` 上伪造结局，
 /// 真实映射一行未跑。把 429 错归成 `httpStatus(429)`、或把空 MIME 的非图片字节判成
 /// `decodeFailed`，都不会有任何测试变红。
-@Suite("HTTP 响应分类")
+@Suite("HTTP 响应分类", .serialized)
 struct HTTPClassificationTests {
 
     private typealias Fetcher = URLSessionImageFetcher

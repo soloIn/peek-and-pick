@@ -122,12 +122,12 @@ private func makeCandidates(_ items: [String]) -> [PreviewCandidate] {
 private let imageItems = (0..<5).map { "https://example.com/\($0).jpg" }
 
 @MainActor
-@Suite("取图加载器")
+@Suite("取图加载器", .serialized)
 struct ImageLoaderTests {
 
     /// 轮询到状态满足条件为止。取图是异步的，步进由主线程让出来推进。
     private func waitUntil(
-        timeout: Duration = .seconds(2),
+        timeout: Duration = .seconds(10),
         _ condition: @MainActor () -> Bool
     ) async {
         let deadline = ContinuousClock.now + timeout
@@ -433,7 +433,7 @@ struct ImageLoaderTests {
 /// 这一条比它看起来重要——判定写松了会变成每停一下就发一次前台往返，
 /// 写紧了就退回到「等滑到尾卡才发」，那几秒空白又回来了。
 @MainActor
-@Suite("预取窗口是否够用")
+@Suite("预取窗口是否够用", .serialized)
 struct PrefetchWindowTests {
 
     private func loader() -> ImageLoader {

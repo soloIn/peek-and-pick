@@ -3,7 +3,7 @@ import Testing
 @testable import PeekPick
 
 @MainActor
-@Suite("骨架")
+@Suite("骨架", .serialized)
 struct SmokeTests {
 
     /// 这条以前是 `#expect(Bool(true))`——语法上有断言，语义上什么都没有，

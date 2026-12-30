@@ -7,7 +7,7 @@ import PeekPickCore
 @testable import PeekPick
 
 @MainActor
-@Suite("卡片流形态")
+@Suite("卡片流形态", .serialized)
 struct PickerStateTests {
 
     private func presented(
@@ -260,7 +260,7 @@ private func makeDiskCache() -> (DiskImageCache, URL) {
 }
 
 @MainActor
-@Suite("空态占用与清理")
+@Suite("空态占用与清理", .serialized)
 struct CacheUsageTests {
 
     @Test("三档尺寸：0 是 B、千级是 KB、兆级是 MB")
@@ -313,7 +313,7 @@ struct CacheUsageTests {
             cacheIdentities: ["photo-2"]
         )[0]
         loader.load(index: 0, candidate: candidate)
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(10)
         while ContinuousClock.now < deadline {
             if case .image = loader.state(for: 0) { break }
             try? await Task.sleep(for: .milliseconds(5))
